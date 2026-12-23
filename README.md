@@ -6,6 +6,7 @@ Deploy **Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`)** or any Hu
 
 ## Files
 
+- [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Complete architecture documentation with Mermaid diagrams, design decisions, live Colab L4 test findings, security model/limitations, and CLI reference.
 - [deploy_hf.py](./deploy_hf.py) — Single-file stdlib CLI that detects the environment/GPU, builds tuned `sglang` or `vllm` flags, optionally installs the engine, stages cached weights, exposes a tunnel on Colab, waits for `/health`, and can push/launch remotely on any GCP VM via `gcloud`.
 - [key_manager.py](./key_manager.py) — Stdlib SQLite API-key manager, **Web UI (`/keys`)**, SSH CLI (`issue` / `list` / `revoke`), and streaming OpenAI-compatible auth proxy (stores only SHA-256 key hashes).
 - [deploy_colab.ipynb](./deploy_colab.ipynb) — Ready-to-upload Colab G4 notebook calling `deploy_hf.py` and `benchmark_agents.py`.
