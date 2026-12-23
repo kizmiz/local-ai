@@ -9,3 +9,4 @@ __pycache__/
 *.log
 endpoint.json
 local-ai-deploy/
+.pi/
