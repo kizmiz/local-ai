@@ -171,7 +171,7 @@ class KeyStore:
             return {"id": row["id"], "name": row["name"]}
 
 
-UI_HTML = """<!doctype html>
+UI_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
