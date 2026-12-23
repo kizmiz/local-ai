@@ -1,0 +1,86 @@
+# Local AI Deployment Toolkit (Colab & GCP VM)
+
+Deploy **Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`)** or any Hugging Face model onto a **Google Colab G4** runtime or **GCP GPU VM** with automatic GPU detection, `sm_120` Blackwell flags, OpenAI-compatible serving, optional Cloudflare HTTPS tunneling, and a 20-agent concurrency benchmark.
+
+## Files
+
+- [deploy_hf.py](./deploy_hf.py) — Single-file stdlib CLI that detects the environment/GPU, builds tuned `sglang` or `vllm` flags, optionally installs the engine, stages cached weights, exposes a tunnel on Colab, waits for `/health`, and can push/launch remotely on any GCP VM via `gcloud`.
+- [key_manager.py](./key_manager.py) — Stdlib SQLite API-key manager, **Web UI (`/keys`)**, SSH CLI (`issue` / `list` / `revoke`), and streaming OpenAI-compatible auth proxy (stores only SHA-256 key hashes).
+- [deploy_colab.ipynb](./deploy_colab.ipynb) — Ready-to-upload Colab G4 notebook calling `deploy_hf.py` and `benchmark_agents.py`.
+- [benchmark_agents.py](./benchmark_agents.py) — Stdlib concurrent load tester simulating N agents sharing an identical system prompt prefix (reports aggregate TPS, per-agent TPS, TTFT p50/p95).
+
+## Quickstart: Google Colab (G4 / RTX PRO 6000 96 GB)
+
+1. Open [deploy_colab.ipynb](./deploy_colab.ipynb) in Colab and select **G4 GPU**.
+2. Upload `deploy_hf.py` and `benchmark_agents.py` when prompted in cell 3.
+3. Run all cells — you'll get a `https://*.trycloudflare.com/v1` OpenAI base URL + generated bearer `API_KEY` + 20-agent benchmark output.
+
+## Quickstart: Directly on a GCP GPU VM
+
+```bash
+export INFERENCE_API_KEY="replace-with-strong-secret"
+python3 deploy_hf.py \
+  --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --engine sglang \
+  --concurrency 20 \
+  --smoke-test
+```
+
+To expose safely without opening a firewall port, add `--tunnel cloudflared` (or keep port `30000` private and use SSH forwarding / Tailscale).
+
+## Quickstart: Push Remotely to an Existing GCP VM
+
+```bash
+python3 deploy_hf.py \
+  --gcp-instance my-g4-vm \
+  --gcp-zone us-central1-a \
+  --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --api-key "replace-with-strong-secret" \
+  --smoke-test \
+  --background
+```
+
+## Common Customizations
+
+- **Any other HF model:** `--model Qwen/Qwen3-32B-FP8`
+- **Switch engine to vLLM:** `--engine vllm`
+- **Enable DFlash speculative decoding on Muse Glimmer 1.5** (helps single-stream / low concurrency; benchmark before using at 20 concurrent): `--dflash`
+- **Preview exact flags without executing:** `--dry-run` (plus `--gpu-name`, `--gpu-vram-gb`, `--gpu-cc` to simulate hardware)
+- **Adjust Muse Glimmer reasoning effort per request** (client payload):
+  ```json
+  { "extra_body": { "chat_template_kwargs": { "reasoning_effort": "medium" } } }
+  ```
+
+## Authentication & Request Queueing
+
+### Single-key mode (default)
+- **API key auth is enabled by default on Colab tunnels and GCP VMs.** If you don't set `--api-key` / `INFERENCE_API_KEY`, `deploy_hf.py` auto-generates a strong Bearer key and saves it to `/tmp/local-ai-deploy/endpoint.json` (`chmod 600`). Pass `--no-auth` only for trusted private networks.
+- **SGLang admin routes** (e.g., cache flush / weight reload) are locked down with `--admin-api-key` (defaults to `--api-key`, or override via `SGLANG_ADMIN_API_KEY`).
+
+### Per-user / per-agent keys via Web UI or SSH (`--key-manager`)
+Launch with `--key-manager` so SGLang/vLLM stays bound privately on `127.0.0.1:30001` and [key_manager.py](./key_manager.py) fronts port `30000` (with SSE streaming pass-through, request counts, and instant revocation):
+
+```bash
+python3 deploy_hf.py \
+  --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --engine sglang \
+  --concurrency 20 \
+  --key-manager \
+  --smoke-test
+```
+
+- **Web UI:** Open `http://<VM_IP>:30000/keys` (or `<tunnel-url>/keys`, or forward privately with `ssh -L 30000:127.0.0.1:30000 <vm>`), enter the **UI Admin Token** printed at launch (also in `/tmp/local-ai-deploy/endpoint.json`), and issue/revoke labeled keys. Raw keys are shown once; only SHA-256 hashes are stored in `keys.db` (`chmod 600`).
+- **CLI over SSH:**
+  ```bash
+  python3 key_manager.py --db /tmp/local-ai-deploy/keys.db issue --name agent-01
+  python3 key_manager.py --db /tmp/local-ai-deploy/keys.db list
+  python3 key_manager.py --db /tmp/local-ai-deploy/keys.db revoke agent-01
+  ```
+
+### Built-in queueing & smoke test
+- **Built-in queueing:** SGLang exposes OpenAI-compatible routes (`/v1/chat/completions`, `/v1/models`) and queues overflow requests internally when active requests hit `--max-running-requests` (default `28` for `--concurrency 20`), promoting queued requests dynamically with `--schedule-policy lpm`.
+- **`--smoke-test`** checks both that an unauthenticated `/v1/models` call is rejected (`401`/`403`) and that an authenticated completion succeeds. (With `--key-manager`, it issues a temporary test key and revokes it afterward.)
+
+## Why Muse Glimmer 1.5 Fits 20 Agents So Well
+
+`Muse-Glimmer-1.5-30B` uses a hybrid **3:1 local (window 2,048) / global** attention layout with **only 2 KV heads** (`head_dim=128`, 13 global layers). That cuts global KV cache to **~6.5 KiB/token in FP8**—far smaller than typical dense 32B models—so a single 96 GB RTX PRO 6000 can serve 20 concurrent agents with 128K context headroom without thrashing.

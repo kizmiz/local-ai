@@ -1,0 +1,1135 @@
+#!/usr/bin/env python3
+"""Deploy any Hugging Face LLM on a GCP VM, Google Colab runtime, or local GPU.
+
+Defaults are tuned for high-throughput serving of 20 concurrent agents on an
+NVIDIA RTX PRO 6000 Blackwell (Colab G4 / GCP G4, 96 GB, sm_120) running
+meta-models/Muse-Glimmer-1.5-30B-NVFP4 via SGLang (or vLLM).
+
+Examples:
+  # Local on the GPU VM or Colab runtime (auto-detects GPU & environment)
+  python3 deploy_hf.py
+
+  # Any other Hugging Face model with vLLM
+  python3 deploy_hf.py --model Qwen/Qwen3-32B-FP8 --engine vllm --concurrency 20
+
+  # Enable DFlash speculative decoding for Muse Glimmer 1.5 (best for low concurrency)
+  python3 deploy_hf.py --dflash
+
+  # Preview exact install/launch/tunnel commands without running anything
+  python3 deploy_hf.py --dry-run --gpu-name "NVIDIA RTX PRO 6000 Blackwell" \
+      --gpu-vram-gb 96 --gpu-cc 12.0 --engine sglang
+
+  # Push and launch remotely on an existing GCP VM via gcloud
+  python3 deploy_hf.py --gcp-instance my-gpu-vm --gcp-zone us-central1-a \
+      --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 --api-key YOUR_SECRET_KEY
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+DEFAULT_MODEL = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+DEFAULT_DFLASH_DRAFTER = "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
+DEFAULT_PORT = 30000
+
+
+@dataclass
+class GPUInfo:
+    name: str
+    vram_gb: float
+    compute_cap: Tuple[int, int]
+    count: int = 1
+
+    @property
+    def sm(self) -> int:
+        return self.compute_cap[0] * 10 + self.compute_cap[1]
+
+    @property
+    def is_blackwell_workstation(self) -> bool:
+        return self.sm == 120 or self.sm == 121
+
+    @property
+    def is_blackwell(self) -> bool:
+        return self.compute_cap[0] >= 10
+
+    @property
+    def supports_fp8_kv(self) -> bool:
+        # Ada (sm_89), Hopper (sm_90), Blackwell (sm_100/120+)
+        return self.sm >= 89
+
+    @property
+    def supports_nvfp4(self) -> bool:
+        return self.compute_cap[0] >= 10
+
+
+@dataclass
+class DeployPlan:
+    target: str
+    engine: str
+    model: str
+    served_model_name: str
+    gpu: Optional[GPUInfo]
+    tp_size: int
+    context_length: int
+    max_running_requests: int
+    kv_cache_dtype: str
+    mem_fraction: float
+    chunked_prefill_size: int
+    env: Dict[str, str] = field(default_factory=dict)
+    command: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+
+def log(msg: str) -> None:
+    print(f"[deploy_hf] {msg}", flush=True)
+
+
+def run_cmd(
+    cmd: Sequence[str],
+    *,
+    check: bool = True,
+    capture: bool = False,
+    env: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(cmd),
+        check=check,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+        env=env,
+    )
+
+
+def detect_target(requested: str) -> str:
+    if requested != "auto":
+        return requested
+    if "COLAB_RELEASE_TAG" in os.environ or Path("/content").exists():
+        return "colab"
+    # GCP metadata hostname check via DMI product name (fast, offline)
+    dmi = Path("/sys/class/dmi/id/product_name")
+    if dmi.exists():
+        try:
+            if "Google Compute Engine" in dmi.read_text(encoding="utf-8", errors="ignore"):
+                return "gcp"
+        except OSError:
+            pass
+    return "vm"
+
+
+def detect_gpu(args: argparse.Namespace) -> Optional[GPUInfo]:
+    if args.gpu_name or args.gpu_vram_gb or args.gpu_cc:
+        name = args.gpu_name or "Simulated GPU"
+        vram = float(args.gpu_vram_gb or 96.0)
+        cc_str = args.gpu_cc or "12.0"
+        major, minor = (int(x) for x in cc_str.split(".", 1))
+        return GPUInfo(name=name, vram_gb=vram, compute_cap=(major, minor), count=args.gpu_count or 1)
+
+    if not shutil.which("nvidia-smi"):
+        return None
+
+    try:
+        res = run_cmd(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,compute_cap",
+                "--format=csv,noheader,nounits",
+            ],
+            capture=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return None
+
+    name, mem_mib, cc = [part.strip() for part in lines[0].split(",")]
+    major_s, minor_s = (cc.split(".", 1) + ["0"])[:2]
+    return GPUInfo(
+        name=name,
+        vram_gb=float(mem_mib) / 1024.0,
+        compute_cap=(int(major_s), int(minor_s)),
+        count=args.gpu_count or len(lines),
+    )
+
+
+def detect_is_muse_glimmer(model_id: str) -> bool:
+    low = model_id.lower()
+    return "muse-glimmer" in low or "muse_glimmer" in low
+
+
+def detect_is_nvfp4(model_id: str) -> bool:
+    low = model_id.lower()
+    return "nvfp4" in low or "-fp4" in low or "_fp4" in low
+
+
+def detect_is_fp8(model_id: str) -> bool:
+    low = model_id.lower()
+    return "fp8" in low
+
+
+def choose_served_name(model_id: str, override: Optional[str]) -> str:
+    if override:
+        return override
+    # Strip org prefix and trailing -NVFP4/-FP8 only when cleaner, keeping HF tail otherwise
+    tail = model_id.rstrip("/").split("/")[-1]
+    return tail or model_id
+
+
+def probe_help_text(cmd_prefix: Sequence[str], *, dry_run: bool) -> str:
+    if dry_run:
+        return ""
+    if not shutil.which(cmd_prefix[0]):
+        return ""
+    try:
+        res = run_cmd(list(cmd_prefix) + ["--help"], check=False, capture=True)
+        return (res.stdout or "") + "\n" + (res.stderr or "")
+    except Exception:
+        return ""
+
+
+def pick_supported_parser(help_text: str, candidates: Sequence[str], flag: str) -> Optional[str]:
+    """Pick the first parser name mentioned in `--help` for `flag`, else first candidate."""
+    if not help_text:
+        return candidates[0]
+    # Look for choices near the flag name first
+    idx = help_text.find(flag)
+    window = help_text[idx : idx + 600] if idx != -1 else help_text
+    for cand in candidates:
+        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(cand)}(?![A-Za-z0-9_-])", window):
+            return cand
+    for cand in candidates:
+        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(cand)}(?![A-Za-z0-9_-])", help_text):
+            return cand
+    return candidates[0]
+
+
+def flag_supported(help_text: str, flag: str) -> bool:
+    """Return True if `--help` is unavailable (dry-run) or mentions `flag`."""
+    if not help_text:
+        return True
+    return flag in help_text
+
+
+def auto_context_length(model_id: str, gpu: Optional[GPUInfo], concurrency: int) -> int:
+    if not gpu:
+        return 32768
+    total_vram = gpu.vram_gb * gpu.count
+    is_muse = detect_is_muse_glimmer(model_id)
+    if is_muse:
+        # Muse Glimmer 1.5 uses hybrid 3:1 local(2048)/global SWA with only 2 KV heads,
+        # so global KV footprint is tiny (~6.5 KiB/tok in FP8).
+        if total_vram >= 80:
+            return 131072 if concurrency >= 16 else 262144
+        if total_vram >= 40:
+            return 65536
+        return 32768
+    if total_vram >= 80:
+        return 32768 if concurrency >= 16 else 65536
+    if total_vram >= 40:
+        return 16384
+    return 8192
+
+
+def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) -> DeployPlan:
+    model = args.model
+    is_muse = detect_is_muse_glimmer(model)
+    is_nvfp4 = detect_is_nvfp4(model)
+    is_fp8 = detect_is_fp8(model)
+    served_name = choose_served_name(model, args.served_model_name)
+    tp_size = args.tp_size or (gpu.count if gpu and gpu.count > 1 else 1)
+    concurrency = max(1, args.concurrency)
+    max_running_requests = args.max_running_requests or max(concurrency, int(round(concurrency * 1.4)))
+    context_length = args.context_length or auto_context_length(model, gpu, concurrency)
+    chunked_prefill_size = args.chunked_prefill_size
+    mem_fraction = args.mem_fraction
+    notes: List[str] = []
+    env: Dict[str, str] = {}
+
+    if is_nvfp4 and gpu and not gpu.supports_nvfp4:
+        notes.append(
+            f"WARNING: {gpu.name} (sm_{gpu.sm}) does not have native Blackwell NVFP4 Tensor Cores. "
+            "Use a BF16/FP8/AWQ checkpoint or expect slower fallback / unsupported-kernel errors."
+        )
+
+    if args.kv_cache_dtype != "auto":
+        kv_dtype = args.kv_cache_dtype
+    elif gpu and gpu.supports_fp8_kv:
+        kv_dtype = "fp8"
+    else:
+        kv_dtype = "auto"
+
+    if is_muse and not args.dflash and concurrency >= 12:
+        notes.append(
+            "DFlash speculative decoding is OFF by default for high concurrency "
+            f"({concurrency} agents). Pass --dflash to enable it for lower-concurrency / single-stream speed."
+        )
+
+    if args.engine == "sglang":
+        py_cmd = [sys.executable, "-m", "sglang.launch_server"]
+        help_text = probe_help_text(py_cmd, dry_run=args.dry_run)
+        cmd = py_cmd + [
+            "--model-path",
+            model,
+            "--served-model-name",
+            served_name,
+            "--host",
+            args.host,
+            "--port",
+            str(args.port),
+            "--tp-size",
+            str(tp_size),
+            "--context-length",
+            str(context_length),
+            "--max-running-requests",
+            str(max_running_requests),
+            "--mem-fraction-static",
+            f"{mem_fraction:.2f}",
+            "--chunked-prefill-size",
+            str(chunked_prefill_size),
+        ]
+
+        if flag_supported(help_text, "--schedule-policy"):
+            cmd += ["--schedule-policy", "lpm"]
+
+        if kv_dtype != "auto":
+            cmd += ["--kv-cache-dtype", kv_dtype]
+
+        if gpu and gpu.is_blackwell_workstation and (is_nvfp4 or is_fp8):
+            if flag_supported(help_text, "--attention-backend"):
+                cmd += ["--attention-backend", "flashinfer"]
+            if is_nvfp4 and flag_supported(help_text, "--fp4-gemm-backend"):
+                cmd += ["--fp4-gemm-backend", "flashinfer_cutlass"]
+                notes.append(
+                    "Blackwell workstation (sm_120) detected: routing NVFP4 GEMMs via "
+                    "flashinfer_cutlass to avoid raw sm_100 kernel mismatches."
+                )
+
+        if args.quantization != "auto":
+            cmd += ["--quantization", args.quantization]
+        elif is_nvfp4 and not is_muse:
+            # SGLang auto-detects Muse Glimmer NVFP4 from config; for generic ModelOpt FP4 pass modelopt_fp4.
+            cmd += ["--quantization", "modelopt_fp4"]
+
+        if is_muse:
+            r_parser = args.reasoning_parser or pick_supported_parser(
+                help_text, ("muse", "muse_glimmer"), "--reasoning-parser"
+            )
+            t_parser = args.tool_call_parser or pick_supported_parser(
+                help_text, ("muse", "muse_glimmer"), "--tool-call-parser"
+            )
+            if r_parser and flag_supported(help_text, "--reasoning-parser"):
+                cmd += ["--reasoning-parser", r_parser]
+            if t_parser and flag_supported(help_text, "--tool-call-parser"):
+                cmd += ["--tool-call-parser", t_parser]
+        else:
+            if args.reasoning_parser and flag_supported(help_text, "--reasoning-parser"):
+                cmd += ["--reasoning-parser", args.reasoning_parser]
+            if args.tool_call_parser and flag_supported(help_text, "--tool-call-parser"):
+                cmd += ["--tool-call-parser", args.tool_call_parser]
+
+        if args.dflash:
+            drafter = args.draft_model or (DEFAULT_DFLASH_DRAFTER if is_muse else None)
+            if not drafter:
+                raise SystemExit("--dflash requires --draft-model for non-Muse-Glimmer models.")
+            cmd += [
+                "--speculative-algorithm",
+                "DFLASH",
+                "--speculative-draft-model-path",
+                drafter,
+                "--speculative-num-draft-tokens",
+                str(args.num_speculative_tokens),
+            ]
+            if "nvfp4" in drafter.lower() and flag_supported(
+                help_text, "--speculative-draft-model-quantization"
+            ):
+                cmd += ["--speculative-draft-model-quantization", "modelopt_fp4"]
+
+        if args.api_key:
+            cmd += ["--api-key", args.api_key]
+            if flag_supported(help_text, "--admin-api-key"):
+                admin_key = args.admin_api_key or args.api_key
+                cmd += ["--admin-api-key", admin_key]
+
+    elif args.engine == "vllm":
+        vllm_bin = shutil.which("vllm")
+        py_cmd = [vllm_bin, "serve"] if vllm_bin else [sys.executable, "-m", "vllm.entrypoints.openai.api_server"]
+        help_text = probe_help_text(py_cmd, dry_run=args.dry_run)
+
+        if vllm_bin:
+            cmd = [vllm_bin, "serve", model]
+        else:
+            cmd = [sys.executable, "-m", "vllm.entrypoints.openai.api_server", "--model", model]
+
+        cmd += [
+            "--served-model-name",
+            served_name,
+            "--host",
+            args.host,
+            "--port",
+            str(args.port),
+            "--tensor-parallel-size",
+            str(tp_size),
+            "--max-model-len",
+            str(context_length),
+            "--max-num-seqs",
+            str(max_running_requests),
+            "--gpu-memory-utilization",
+            f"{mem_fraction:.2f}",
+            "--enable-prefix-caching",
+            "--enable-chunked-prefill",
+        ]
+
+        if kv_dtype != "auto":
+            cmd += ["--kv-cache-dtype", kv_dtype]
+
+        if gpu and gpu.is_blackwell_workstation and (is_nvfp4 or is_fp8):
+            env["VLLM_ATTENTION_BACKEND"] = "FLASHINFER"
+            env["VLLM_FLASHINFER_FORCE_TENSOR_CORES"] = "1"
+            if flag_supported(help_text, "--attention-backend"):
+                cmd += ["--attention-backend", "FLASHINFER"]
+            notes.append(
+                "Blackwell workstation (sm_120) detected: forcing FLASHINFER attention backend for vLLM."
+            )
+
+        if args.quantization != "auto":
+            cmd += ["--quantization", args.quantization]
+
+        if is_muse:
+            r_parser = args.reasoning_parser or pick_supported_parser(
+                help_text, ("muse_glimmer", "muse"), "--reasoning-parser"
+            )
+            t_parser = args.tool_call_parser or pick_supported_parser(
+                help_text, ("muse_glimmer", "muse"), "--tool-call-parser"
+            )
+            if r_parser and flag_supported(help_text, "--reasoning-parser"):
+                cmd += ["--reasoning-parser", r_parser]
+            if t_parser and flag_supported(help_text, "--tool-call-parser"):
+                cmd += ["--tool-call-parser", t_parser]
+            if flag_supported(help_text, "--enable-auto-tool-choice"):
+                cmd += ["--enable-auto-tool-choice"]
+            if flag_supported(help_text, "--generation-config"):
+                cmd += ["--generation-config", "auto"]
+        else:
+            if args.reasoning_parser and flag_supported(help_text, "--reasoning-parser"):
+                cmd += ["--reasoning-parser", args.reasoning_parser]
+            if args.tool_call_parser and flag_supported(help_text, "--tool-call-parser"):
+                cmd += ["--tool-call-parser", args.tool_call_parser]
+                if flag_supported(help_text, "--enable-auto-tool-choice"):
+                    cmd += ["--enable-auto-tool-choice"]
+
+        if args.dflash:
+            drafter = args.draft_model or (DEFAULT_DFLASH_DRAFTER if is_muse else None)
+            if not drafter:
+                raise SystemExit("--dflash requires --draft-model for non-Muse-Glimmer models.")
+            spec_cfg = json.dumps(
+                {
+                    "method": "dflash",
+                    "model": drafter,
+                    "num_speculative_tokens": args.num_speculative_tokens,
+                }
+            )
+            cmd += ["--speculative-config", spec_cfg]
+
+        if args.api_key:
+            cmd += ["--api-key", args.api_key]
+    else:
+        raise SystemExit(f"Unsupported engine: {args.engine}")
+
+    if args.extra_args:
+        cmd += shlex.split(args.extra_args)
+
+    if args.cache_dir:
+        env["HF_HOME"] = args.cache_dir
+    if args.hf_token:
+        env["HF_TOKEN"] = args.hf_token
+
+    return DeployPlan(
+        target=target,
+        engine=args.engine,
+        model=model,
+        served_model_name=served_name,
+        gpu=gpu,
+        tp_size=tp_size,
+        context_length=context_length,
+        max_running_requests=max_running_requests,
+        kv_cache_dtype=kv_dtype,
+        mem_fraction=mem_fraction,
+        chunked_prefill_size=chunked_prefill_size,
+        env=env,
+        command=cmd,
+        notes=notes,
+    )
+
+
+def print_plan(plan: DeployPlan) -> None:
+    gpu_desc = (
+        f"{plan.gpu.count}x {plan.gpu.name} ({plan.gpu.vram_gb:.1f} GB each, sm_{plan.gpu.sm})"
+        if plan.gpu
+        else "unknown (nvidia-smi not found)"
+    )
+    print("\n" + "=" * 72)
+    print(f"Target              : {plan.target}")
+    print(f"GPU                 : {gpu_desc}")
+    print(f"Engine              : {plan.engine}")
+    print(f"Model               : {plan.model}")
+    print(f"Served model name   : {plan.served_model_name}")
+    print(f"Tensor parallel     : {plan.tp_size}")
+    print(f"Context length      : {plan.context_length:,}")
+    print(f"Max running reqs    : {plan.max_running_requests}")
+    print(f"KV cache dtype      : {plan.kv_cache_dtype}")
+    print(f"Mem fraction        : {plan.mem_fraction:.2f}")
+    if plan.env:
+        print("Env overrides       :")
+        for k, v in plan.env.items():
+            shown = "***" if k == "HF_TOKEN" else v
+            print(f"  {k}={shown}")
+    print("Server command      :")
+    masked_cmd: List[str] = []
+    redact_next = False
+    for tok in plan.command:
+        if redact_next:
+            masked_cmd.append("***")
+            redact_next = False
+            continue
+        masked_cmd.append(tok)
+        if tok in ("--api-key", "--admin-api-key"):
+            redact_next = True
+    print("  " + " \\\n    ".join(shlex.quote(tok) for tok in masked_cmd))
+    if plan.notes:
+        print("Notes               :")
+        for note in plan.notes:
+            print(textwrap.fill(note, width=72, initial_indent="  - ", subsequent_indent="    "))
+    print("=" * 72 + "\n", flush=True)
+
+
+def install_engine(engine: str, *, dry_run: bool) -> None:
+    pkgs = ["huggingface_hub[cli]", "hf_transfer"]
+    if engine == "sglang":
+        pkgs.append("sglang[all]")
+    elif engine == "vllm":
+        pkgs.append("vllm")
+
+    # Prefer uv if installed for much faster installs
+    if shutil.which("uv"):
+        cmd = ["uv", "pip", "install", "--system", "-U"] + pkgs
+    else:
+        cmd = [sys.executable, "-m", "pip", "install", "-U"] + pkgs
+
+    log(f"Install command: {' '.join(shlex.quote(c) for c in cmd)}")
+    if not dry_run:
+        run_cmd(cmd, check=True)
+
+
+def ensure_engine_installed(engine: str, *, force_install: bool, dry_run: bool) -> None:
+    if force_install:
+        install_engine(engine, dry_run=dry_run)
+        return
+    if dry_run:
+        return
+    mod = "sglang" if engine == "sglang" else "vllm"
+    check = run_cmd([sys.executable, "-c", f"import {mod}"], check=False, capture=True)
+    if check.returncode != 0:
+        log(f"{mod} not installed; installing automatically...")
+        install_engine(engine, dry_run=False)
+    else:
+        log(f"{mod} is already installed.")
+
+
+def maybe_stage_weights(args: argparse.Namespace, env: Dict[str, str]) -> str:
+    """Optionally pre-download model weights (and draft model) onto fast local disk."""
+    local_cache = args.cache_dir
+    if args.stage_from_drive and Path(args.stage_from_drive).exists():
+        dst = Path(local_cache or "/content/hf-cache")
+        dst.mkdir(parents=True, exist_ok=True)
+        src = Path(args.stage_from_drive)
+        log(f"Staging cached weights from {src} -> {dst} (fast local disk)...")
+        if not args.dry_run:
+            # cp -rn keeps existing files and avoids slow FUSE streaming during model load
+            run_cmd(["cp", "-rn", f"{src}/.", str(dst)], check=True)
+        env["HF_HOME"] = str(dst)
+        return str(dst)
+
+    if args.download_first and not args.dry_run:
+        merged_env = os.environ.copy()
+        merged_env.update(env)
+        merged_env.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+        models = [args.model]
+        if args.dflash:
+            drafter = args.draft_model or (
+                DEFAULT_DFLASH_DRAFTER if detect_is_muse_glimmer(args.model) else None
+            )
+            if drafter:
+                models.append(drafter)
+        for m in models:
+            log(f"Pre-downloading {m} ...")
+            cli = shutil.which("hf") or shutil.which("huggingface-cli")
+            if cli:
+                run_cmd([cli, "download", m], check=True, env=merged_env)
+            else:
+                run_cmd(
+                    [
+                        sys.executable,
+                        "-c",
+                        f"from huggingface_hub import snapshot_download; snapshot_download({m!r})",
+                    ],
+                    check=True,
+                    env=merged_env,
+                )
+    return local_cache or ""
+
+
+def ensure_cloudflared(*, dry_run: bool) -> str:
+    existing = shutil.which("cloudflared")
+    if existing:
+        return existing
+    target_path = Path("/usr/local/bin/cloudflared")
+    if target_path.exists():
+        return str(target_path)
+    url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+    log(f"Installing cloudflared from {url}")
+    if dry_run:
+        return str(target_path)
+    urllib.request.urlretrieve(url, str(target_path))
+    target_path.chmod(0o755)
+    return str(target_path)
+
+
+def start_cloudflared_tunnel(
+    port: int, log_path: Path, *, dry_run: bool, background: bool = False
+) -> Tuple[Optional[subprocess.Popen[str]], Optional[str]]:
+    binary = ensure_cloudflared(dry_run=dry_run)
+    cmd = [binary, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"]
+    log(f"Tunnel command: {' '.join(cmd)}")
+    if dry_run:
+        return None, "https://<generated-by-cloudflared>.trycloudflare.com"
+
+    log_file = log_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=background,
+    )
+
+    url_re = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+    deadline = time.time() + 45
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            log_file.close()
+            raise RuntimeError(f"cloudflared exited early (code {proc.returncode}); see {log_path}")
+        try:
+            text = log_path.read_text(encoding="utf-8", errors="ignore")
+            m = url_re.search(text)
+            if m:
+                return proc, m.group(0)
+        except OSError:
+            pass
+        time.sleep(0.5)
+    log(f"Tunnel started (pid={proc.pid}), URL not yet parsed; inspect {log_path}")
+    return proc, None
+
+
+def wait_for_health(port: int, timeout_s: int, proc: subprocess.Popen[str], log_path: Path) -> None:
+    url = f"http://127.0.0.1:{port}/health"
+    deadline = time.time() + timeout_s
+    last_log = 0.0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            tail = ""
+            if log_path.exists():
+                lines = log_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                tail = "\n".join(lines[-40:])
+            raise RuntimeError(
+                f"Server process exited with code {proc.returncode} before becoming healthy.\n"
+                f"Last log lines from {log_path}:\n{tail}"
+            )
+        try:
+            with urllib.request.urlopen(url, timeout=3) as resp:
+                if resp.status == 200:
+                    return
+        except Exception:
+            pass
+        now = time.time()
+        if now - last_log >= 15:
+            log(f"Waiting for server health at {url} ... (logs: {log_path})")
+            last_log = now
+        time.sleep(2)
+    raise TimeoutError(f"Server did not become healthy within {timeout_s}s; check {log_path}")
+
+
+def run_smoke_test(base_url: str, model_name: str, api_key: Optional[str]) -> None:
+    if api_key:
+        # Verify unauthenticated requests are rejected (401/403)
+        unauth_req = urllib.request.Request(f"{base_url.rstrip('/')}/models", method="GET")
+        try:
+            with urllib.request.urlopen(unauth_req, timeout=15) as resp:
+                raise RuntimeError(
+                    f"Auth check FAILED: unauthenticated /v1/models returned HTTP {resp.status}"
+                )
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (401, 403):
+                raise RuntimeError(
+                    f"Auth check unexpected HTTP {exc.code} on unauthenticated /v1/models"
+                ) from exc
+            log(f"Auth check OK: unauthenticated request rejected with HTTP {exc.code}")
+
+    payload = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": "You are a concise helpful assistant."},
+            {"role": "user", "content": "Reply with exactly: DEPLOY_OK"},
+        ],
+        "max_tokens": 64,
+        "temperature": 0.0,
+    }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    dt = time.perf_counter() - t0
+    msg = data["choices"][0]["message"]
+    content = (msg.get("content") or "").strip()
+    reasoning = msg.get("reasoning_content") or ""
+    usage = data.get("usage", {})
+    log(
+        f"Smoke test OK in {dt:.2f}s | content={content!r} | "
+        f"reasoning_chars={len(reasoning)} | usage={usage}"
+    )
+
+
+def deploy_remote_gcp(args: argparse.Namespace) -> int:
+    if not args.dry_run and not shutil.which("gcloud"):
+        raise SystemExit("gcloud CLI not found. Install Google Cloud SDK or run deploy_hf.py on the VM.")
+
+    remote_script = "/tmp/deploy_hf.py"
+    remote_km_script = "/tmp/key_manager.py"
+    base_gcloud = ["--zone", args.gcp_zone]
+    if args.gcp_project:
+        base_gcloud += ["--project", args.gcp_project]
+
+    scp_sources = [str(Path(__file__).resolve())]
+    km_local = Path(__file__).resolve().parent / "key_manager.py"
+    if args.key_manager and km_local.exists():
+        scp_sources.append(str(km_local))
+    scp_cmd = ["gcloud", "compute", "scp"] + scp_sources + [f"{args.gcp_instance}:/tmp/"] + base_gcloud
+    # Forward all serving flags to the remote VM, stripping remote-launcher flags
+    forwarded: List[str] = [
+        "--target", "gcp",
+        "--engine", args.engine,
+        "--model", args.model,
+        "--host", args.host,
+        "--port", str(args.port),
+        "--concurrency", str(args.concurrency),
+        "--mem-fraction", str(args.mem_fraction),
+        "--chunked-prefill-size", str(args.chunked_prefill_size),
+        "--kv-cache-dtype", args.kv_cache_dtype,
+        "--quantization", args.quantization,
+        "--health-timeout", str(args.health_timeout),
+        "--work-dir", args.work_dir,
+        "--tunnel", args.tunnel,
+    ]
+    if args.served_model_name:
+        forwarded += ["--served-model-name", args.served_model_name]
+    if args.context_length:
+        forwarded += ["--context-length", str(args.context_length)]
+    if args.max_running_requests:
+        forwarded += ["--max-running-requests", str(args.max_running_requests)]
+    if args.tp_size:
+        forwarded += ["--tp-size", str(args.tp_size)]
+    if args.install:
+        forwarded.append("--install")
+    if args.download_first:
+        forwarded.append("--download-first")
+    if args.dflash:
+        forwarded += ["--dflash", "--num-speculative-tokens", str(args.num_speculative_tokens)]
+    if args.draft_model:
+        forwarded += ["--draft-model", args.draft_model]
+    if args.reasoning_parser:
+        forwarded += ["--reasoning-parser", args.reasoning_parser]
+    if args.tool_call_parser:
+        forwarded += ["--tool-call-parser", args.tool_call_parser]
+    if args.api_key:
+        forwarded += ["--api-key", args.api_key]
+    if args.admin_api_key:
+        forwarded += ["--admin-api-key", args.admin_api_key]
+    if args.no_auth:
+        forwarded.append("--no-auth")
+    if args.key_manager:
+        forwarded.append("--key-manager")
+    if args.ui_admin_token:
+        forwarded += ["--ui-admin-token", args.ui_admin_token]
+    if args.hf_token:
+        forwarded += ["--hf-token", args.hf_token]
+    if args.cache_dir:
+        forwarded += ["--cache-dir", args.cache_dir]
+    if args.extra_args:
+        forwarded += ["--extra-args", args.extra_args]
+    if args.smoke_test:
+        forwarded.append("--smoke-test")
+    if args.background:
+        forwarded.append("--background")
+    if args.dry_run:
+        forwarded.append("--dry-run")
+
+    remote_cmd_str = "python3 " + shlex.quote(remote_script) + " " + " ".join(shlex.quote(x) for x in forwarded)
+    ssh_cmd = ["gcloud", "compute", "ssh", args.gcp_instance, "--command", remote_cmd_str] + base_gcloud
+
+    log("Remote SCP command:\n  " + " ".join(shlex.quote(x) for x in scp_cmd))
+    log("Remote SSH command:\n  " + " ".join(shlex.quote(x) for x in ssh_cmd))
+    if args.dry_run:
+        return 0
+
+    run_cmd(scp_cmd, check=True)
+    run_cmd(ssh_cmd, check=True)
+    return 0
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Deploy any Hugging Face LLM on GCP VM, Colab, or local GPU.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--model", default=DEFAULT_MODEL, help="Hugging Face repo ID or local model path.")
+    p.add_argument("--served-model-name", default=None, help="OpenAI API model name override.")
+    p.add_argument("--engine", choices=("sglang", "vllm"), default="sglang", help="Inference backend.")
+    p.add_argument("--target", choices=("auto", "colab", "gcp", "vm"), default="auto")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p.add_argument("--concurrency", type=int, default=20, help="Target concurrent agents/users.")
+    p.add_argument("--max-running-requests", type=int, default=None, help="Engine max running seqs.")
+    p.add_argument("--context-length", type=int, default=None, help="Max sequence length override.")
+    p.add_argument("--tp-size", type=int, default=None, help="Tensor parallel size override.")
+    p.add_argument("--kv-cache-dtype", default="auto", help="auto, fp8, bf16, etc.")
+    p.add_argument("--quantization", default="auto", help="auto, modelopt_fp4, modelopt, fp8, etc.")
+    p.add_argument("--mem-fraction", type=float, default=0.88, help="GPU memory fraction for engine.")
+    p.add_argument("--chunked-prefill-size", type=int, default=4096)
+    p.add_argument("--dflash", action="store_true", help="Enable DFlash speculative decoding.")
+    p.add_argument("--draft-model", default=None, help="Optional DFlash drafter HF repo ID.")
+    p.add_argument("--num-speculative-tokens", type=int, default=6)
+    p.add_argument("--reasoning-parser", default=None)
+    p.add_argument("--tool-call-parser", default=None)
+    p.add_argument("--extra-args", default="", help="Extra raw args appended to the engine command.")
+    p.add_argument("--api-key", default=os.environ.get("INFERENCE_API_KEY"), help="Bearer API key.")
+    p.add_argument(
+        "--admin-api-key",
+        default=os.environ.get("SGLANG_ADMIN_API_KEY"),
+        help="Optional SGLang admin API key for mutation routes (defaults to --api-key).",
+    )
+    p.add_argument(
+        "--no-auth",
+        action="store_true",
+        help="Allow running without an API key even when exposing a public tunnel.",
+    )
+    p.add_argument(
+        "--key-manager",
+        action="store_true",
+        help="Run key_manager.py in front of the engine for per-user/agent keys, Web UI (/keys), and SSH CLI.",
+    )
+    p.add_argument(
+        "--ui-admin-token",
+        default=os.environ.get("KEY_MANAGER_ADMIN_TOKEN"),
+        help="Admin token protecting the /keys Web UI (auto-generated if omitted).",
+    )
+    p.add_argument("--hf-token", default=os.environ.get("HF_TOKEN"), help="HF token for gated repos.")
+    p.add_argument("--cache-dir", default=None, help="HF_HOME directory for model weights.")
+    p.add_argument(
+        "--stage-from-drive",
+        default=None,
+        help="Copy cached HF weights from Google Drive mount to fast local disk before launch.",
+    )
+    p.add_argument("--install", action="store_true", help="Install/upgrade engine packages before launch.")
+    p.add_argument("--download-first", action="store_true", help="Pre-download HF weights before boot.")
+    p.add_argument(
+        "--tunnel",
+        choices=("auto", "none", "cloudflared"),
+        default="auto",
+        help="Expose endpoint publicly via Cloudflare quick tunnel (auto enables on Colab).",
+    )
+    p.add_argument("--health-timeout", type=int, default=900, help="Seconds to wait for /health.")
+    p.add_argument("--smoke-test", action="store_true", help="Send a test completion once ready.")
+    p.add_argument("--background", action="store_true", help="Leave server running and return immediately after health check.")
+    p.add_argument("--work-dir", default="/tmp/local-ai-deploy", help="Directory for logs and PID files.")
+    p.add_argument("--dry-run", action="store_true", help="Print plan/commands without running anything.")
+
+    # Remote GCP launcher options
+    gcp = p.add_argument_group("Remote GCP VM launch (optional)")
+    gcp.add_argument("--gcp-instance", default=None, help="Existing GCE VM name to deploy onto.")
+    gcp.add_argument("--gcp-zone", default="us-central1-a", help="GCE VM zone.")
+    gcp.add_argument("--gcp-project", default=None, help="GCP project ID (optional).")
+
+    # Hardware simulation overrides (useful for dry-run planning)
+    sim = p.add_argument_group("Hardware override (for --dry-run planning)")
+    sim.add_argument("--gpu-name", default=None)
+    sim.add_argument("--gpu-vram-gb", type=float, default=None)
+    sim.add_argument("--gpu-cc", default=None, help="Compute capability, e.g. 12.0")
+    sim.add_argument("--gpu-count", type=int, default=None)
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+
+    if args.gcp_instance:
+        return deploy_remote_gcp(args)
+
+    target = detect_target(args.target)
+    use_tunnel = args.tunnel == "cloudflared" or (args.tunnel == "auto" and target == "colab")
+    public_host = args.host
+    public_port = args.port
+    upstream_port = args.port
+    ui_admin_token = args.ui_admin_token or ""
+    generated_admin_token = False
+    generated_key = False
+
+    if args.key_manager:
+        # Engine listens privately on localhost; key_manager.py owns the public port.
+        upstream_port = args.port + 1
+        args.host = "127.0.0.1"
+        args.port = upstream_port
+        if not args.api_key:
+            args.api_key = secrets.token_urlsafe(32)
+        if not ui_admin_token:
+            ui_admin_token = secrets.token_urlsafe(24)
+            generated_admin_token = True
+    elif not args.api_key and not args.no_auth and (use_tunnel or target == "gcp"):
+        args.api_key = secrets.token_urlsafe(32)
+        generated_key = True
+
+    gpu = detect_gpu(args)
+    plan = build_plan(args, gpu, target)
+    if args.key_manager:
+        plan.notes.append(
+            f"Key Manager enabled: {args.engine} binds privately to 127.0.0.1:{upstream_port}; "
+            f"key_manager.py exposes {public_host}:{public_port} with /keys UI and SSH CLI."
+        )
+    elif generated_key:
+        plan.notes.append(
+            "Auto-generated a Bearer API key because no --api-key / INFERENCE_API_KEY was set "
+            "(pass --no-auth to disable). Key is saved in endpoint.json (chmod 600)."
+        )
+    print_plan(plan)
+
+    km_script = Path(__file__).resolve().parent / "key_manager.py"
+    km_db = Path(args.work_dir) / "keys.db"
+    km_cmd: Optional[List[str]] = None
+    if args.key_manager:
+        km_cmd = [
+            sys.executable,
+            str(km_script),
+            "--db",
+            str(km_db),
+            "serve",
+            "--host",
+            public_host,
+            "--port",
+            str(public_port),
+            "--upstream-host",
+            "127.0.0.1",
+            "--upstream-port",
+            str(upstream_port),
+            "--model",
+            plan.served_model_name,
+        ]
+        log(f"Key Manager command: {' '.join(shlex.quote(x) for x in km_cmd)}")
+
+    if args.dry_run:
+        if use_tunnel:
+            start_cloudflared_tunnel(public_port, Path(args.work_dir) / "tunnel.log", dry_run=True)
+        if generated_key:
+            log(f"Dry-run generated API key preview: {args.api_key}")
+        if generated_admin_token:
+            log(f"Dry-run generated UI admin token preview: {ui_admin_token}")
+        log("Dry run complete — no changes made.")
+        return 0
+
+    if not gpu:
+        log("WARNING: No NVIDIA GPU detected via nvidia-smi; continuing anyway.")
+
+    ensure_engine_installed(args.engine, force_install=args.install, dry_run=False)
+    maybe_stage_weights(args, plan.env)
+
+    work_dir = Path(args.work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    server_log = work_dir / "server.log"
+    km_log = work_dir / "key_manager.log"
+    tunnel_log = work_dir / "tunnel.log"
+    meta_file = work_dir / "endpoint.json"
+
+    merged_env = os.environ.copy()
+    merged_env.update(plan.env)
+
+    log(f"Launching {plan.engine} server (log: {server_log}) ...")
+    server_fp = server_log.open("w", encoding="utf-8")
+    server_proc = subprocess.Popen(
+        plan.command,
+        stdout=server_fp,
+        stderr=subprocess.STDOUT,
+        env=merged_env,
+        text=True,
+        start_new_session=args.background,
+    )
+
+    km_proc: Optional[subprocess.Popen[str]] = None
+    km_fp = None
+    tunnel_proc: Optional[subprocess.Popen[str]] = None
+    tunnel_url: Optional[str] = None
+    try:
+        wait_for_health(upstream_port, args.health_timeout, server_proc, server_log)
+        log(f"Upstream {plan.engine} is HEALTHY on 127.0.0.1:{upstream_port}")
+
+        if km_cmd is not None:
+            if not km_script.exists():
+                raise RuntimeError(f"key_manager.py not found at {km_script}")
+            km_env = os.environ.copy()
+            km_env["UPSTREAM_API_KEY"] = args.api_key or ""
+            km_env["KEY_MANAGER_ADMIN_TOKEN"] = ui_admin_token
+            km_fp = km_log.open("w", encoding="utf-8")
+            km_proc = subprocess.Popen(
+                km_cmd,
+                stdout=km_fp,
+                stderr=subprocess.STDOUT,
+                env=km_env,
+                text=True,
+                start_new_session=args.background,
+            )
+            wait_for_health(public_port, 30, km_proc, km_log)
+            log(f"Key Manager proxy + UI is HEALTHY on {public_host}:{public_port}")
+
+        local_base = f"http://127.0.0.1:{public_port}/v1"
+
+        if use_tunnel:
+            tunnel_proc, tunnel_url = start_cloudflared_tunnel(
+                public_port, tunnel_log, dry_run=False, background=args.background
+            )
+
+        public_origin = tunnel_url if tunnel_url else f"http://<VM_IP>:{public_port}"
+        public_base = f"{public_origin}/v1"
+        endpoint_info = {
+            "engine": plan.engine,
+            "model": plan.model,
+            "served_model_name": plan.served_model_name,
+            "local_base_url": local_base,
+            "public_base_url": public_base,
+            "api_key": None if args.key_manager else args.api_key,
+            "key_manager": args.key_manager,
+            "key_manager_ui_url": f"{public_origin}/keys" if args.key_manager else None,
+            "key_manager_admin_token": ui_admin_token if args.key_manager else None,
+            "key_manager_db": str(km_db) if args.key_manager else None,
+            "key_manager_pid": km_proc.pid if km_proc else None,
+            "server_pid": server_proc.pid,
+            "tunnel_pid": tunnel_proc.pid if tunnel_proc else None,
+            "server_log": str(server_log),
+            "tunnel_log": str(tunnel_log) if tunnel_proc else None,
+        }
+        meta_file.write_text(json.dumps(endpoint_info, indent=2) + "\n", encoding="utf-8")
+        try:
+            meta_file.chmod(0o600)
+        except OSError:
+            pass
+
+        print("\n" + "=" * 72)
+        print("ENDPOINT READY")
+        print(f"  Local base URL   : {local_base}")
+        print(f"  Public base URL  : {public_base}")
+        print(f"  Model name       : {plan.served_model_name}")
+        print(f"  Server PID       : {server_proc.pid} (log: {server_log})")
+        if km_proc:
+            print(f"  Key Manager PID  : {km_proc.pid} (log: {km_log})")
+            print(f"  Key Manager UI   : {public_origin}/keys")
+            print(f"  UI Admin Token   : {ui_admin_token}")
+            print(
+                f"  Issue via SSH    : python3 {km_script} --db {km_db} issue --name alice"
+            )
+            print(
+                f"  List / Revoke    : python3 {km_script} --db {km_db} list | revoke <id|name>"
+            )
+        if tunnel_proc:
+            print(f"  Tunnel PID       : {tunnel_proc.pid} (log: {tunnel_log})")
+        if target == "gcp" and not tunnel_proc:
+            print(
+                f"  GCP firewall hint: ensure tcp:{public_port} is open (or use --tunnel cloudflared / SSH tunnel)."
+            )
+        if not args.key_manager:
+            if args.api_key:
+                print("  Auth header      : Authorization: Bearer <api-key>")
+                if generated_key:
+                    print(f"  Generated API key: {args.api_key}")
+            else:
+                print("  WARNING          : Auth DISABLED (--no-auth). Do not expose publicly.")
+        print(f"  Metadata file    : {meta_file}")
+        print("=" * 72 + "\n", flush=True)
+
+        if args.smoke_test:
+            if args.key_manager:
+                # Issue temporary key via key_manager CLI, verify 401 -> 200 -> revoke -> 401
+                out = run_cmd(
+                    [sys.executable, str(km_script), "--db", str(km_db), "issue", "--name", "smoke-test", "--json"],
+                    capture=True,
+                )
+                temp = json.loads(out.stdout)
+                try:
+                    run_smoke_test(local_base, plan.served_model_name, temp["api_key"])
+                finally:
+                    run_cmd(
+                        [sys.executable, str(km_script), "--db", str(km_db), "revoke", str(temp["id"])],
+                        check=False,
+                    )
+            else:
+                run_smoke_test(local_base, plan.served_model_name, args.api_key)
+
+        if args.background:
+            log("Running in background mode; exiting launcher.")
+            return 0
+
+        log("Press Ctrl+C to stop server" + (" and tunnel." if tunnel_proc else "."))
+        while server_proc.poll() is None and (km_proc is None or km_proc.poll() is None):
+            time.sleep(2)
+        return server_proc.returncode or 0
+    except KeyboardInterrupt:
+        log("Shutting down...")
+        return 0
+    finally:
+        if not args.background:
+            for p in (tunnel_proc, km_proc, server_proc):
+                if p is not None and p.poll() is None:
+                    p.terminate()
+            for p in (tunnel_proc, km_proc, server_proc):
+                if p is not None:
+                    try:
+                        p.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+            server_fp.close()
+            if km_fp is not None:
+                km_fp.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
