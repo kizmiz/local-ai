@@ -1,0 +1,22 @@
+{
+  "name": "@kizmiz/local-ai",
+  "version": "0.1.0",
+  "description": "Agentic deployment plugin (Skill + stdio MCP server) for serving Muse Glimmer 1.5 or any Hugging Face LLM on Colab or GCP VMs with SGLang/vLLM and per-user API key management.",
+  "license": "Apache-2.0",
+  "keywords": [
+    "pi-package",
+    "mcp",
+    "sglang",
+    "vllm",
+    "colab",
+    "gcp",
+    "local-ai"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kizmiz/local-ai.git"
+  },
+  "pi": {
+    "skills": ["./skills"]
+  }
+}

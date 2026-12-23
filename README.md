@@ -7,10 +7,29 @@ Deploy **Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`)** or any Hu
 ## Files
 
 - [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Complete architecture documentation with Mermaid diagrams, design decisions, live Colab L4 test findings, security model/limitations, and CLI reference.
+- [mcp_server.py](./mcp_server.py) — Stdlib-only stdio MCP server exposing deployment, status, key management, benchmark, and Pi setup tools to any MCP-compatible agent.
+- [skills/local-ai-deploy/SKILL.md](./skills/local-ai-deploy/SKILL.md) — Standard Agent Skill (`SKILL.md`) for Pi, Claude Code, Antigravity, Codex, Gemini CLI, and compatible agents.
+- [package.json](./package.json) / [.claude-plugin/plugin.json](./.claude-plugin/plugin.json) / [.mcp.json](./.mcp.json) — One-command plugin manifests across agent hosts.
 - [deploy_hf.py](./deploy_hf.py) — Single-file stdlib CLI that detects the environment/GPU, builds tuned `sglang` or `vllm` flags, optionally installs the engine, stages cached weights, exposes a tunnel on Colab, waits for `/health`, and can push/launch remotely on any GCP VM via `gcloud`.
 - [key_manager.py](./key_manager.py) — Stdlib SQLite API-key manager, **Web UI (`/keys`)**, SSH CLI (`issue` / `list` / `revoke`), and streaming OpenAI-compatible auth proxy (stores only SHA-256 key hashes).
 - [deploy_colab.ipynb](./deploy_colab.ipynb) — Ready-to-upload Colab G4 notebook calling `deploy_hf.py` and `benchmark_agents.py`.
 - [benchmark_agents.py](./benchmark_agents.py) — Stdlib concurrent load tester simulating N agents sharing an identical system prompt prefix (reports aggregate TPS, per-agent TPS, TTFT p50/p95).
+
+## Install as a Plugin on Any Agent
+
+This repository works out of the box as an **Agent Skill** + **zero-dependency stdio MCP server** (`plan_deploy`, `deploy_model`, `get_endpoint_status`, `issue_api_key`, `list_api_keys`, `revoke_api_key`, `benchmark_endpoint`, `configure_pi`).
+
+### Pi Coding Agent
+```bash
+pi install git:github.com/kizmiz/local-ai
+pi mcp add local-ai -- python3 /absolute/path/to/local-ai/mcp_server.py
+```
+
+### Claude Code / Cursor / VS Code / Any MCP Host
+Add [`.mcp.json`](./.mcp.json) (replacing `./mcp_server.py` with the absolute path to your clone) or load the repo directly as a Claude Code plugin via [`.claude-plugin/plugin.json`](./.claude-plugin/plugin.json).
+
+### Antigravity / Codex / Gemini CLI / Any Agent Skills Host
+Copy or symlink [`skills/local-ai-deploy/`](./skills/local-ai-deploy/) into your agent's skills directory (e.g. `~/.gemini/antigravity/skills/` or `~/.agents/skills/`).
 
 ## Quickstart: Google Colab (G4 / RTX PRO 6000 96 GB)
 

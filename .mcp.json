@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "local-ai": {
+      "command": "python3",
+      "args": ["./mcp_server.py"],
+      "description": "Plan, deploy, secure, manage API keys, benchmark, and configure Pi for Hugging Face LLM inference on Colab or GCP VMs."
+    }
+  }
+}

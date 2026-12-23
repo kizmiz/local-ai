@@ -9,5 +9,5 @@ __pycache__/
 *.log
 *.jsonl
 endpoint.json
-local-ai-deploy/
+/local-ai-deploy/
 .pi/

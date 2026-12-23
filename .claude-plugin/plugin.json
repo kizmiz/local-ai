@@ -1,0 +1,14 @@
+{
+  "name": "local-ai",
+  "version": "0.1.0",
+  "description": "Deploy Muse Glimmer 1.5 or any Hugging Face LLM on Colab or GCP VMs with SGLang/vLLM, per-user API key management (/keys UI + SSH CLI), and 20-agent benchmarking.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/kizmiz/local-ai",
+  "skills": "./skills/",
+  "mcpServers": {
+    "local-ai": {
+      "command": "python3",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/mcp_server.py"]
+    }
+  }
+}

@@ -125,6 +125,9 @@ flowchart TD
 | [`deploy_colab.ipynb`](../deploy_colab.ipynb) | Ready-to-upload Colab G4 notebook calling `deploy_hf.py` and `benchmark_agents.py` with auto-generated API key and optional Drive staging. |
 | [`README.md`](../README.md) | Concise quickstarts for Colab, GCP VM, remote `gcloud`, `--key-manager`, and Pi configuration. |
 | [`LICENSE`](../LICENSE) | Canonical Apache License 2.0 (applies to this toolkit; deployed model weights remain under their own licenses/usage policies). |
+| [`mcp_server.py`](../mcp_server.py) | Zero-dependency stdio MCP server wrapping `deploy_hf.py`, `key_manager.py`, `benchmark_agents.py`, and Pi config into 8 agent tools (`plan_deploy`, `deploy_model`, `get_endpoint_status`, `issue_api_key`, `list_api_keys`, `revoke_api_key`, `benchmark_endpoint`, `configure_pi`). |
+| [`skills/local-ai-deploy/SKILL.md`](../skills/local-ai-deploy/SKILL.md) | Portable Agent Skill following the standard `SKILL.md` format for Pi, Claude Code, Antigravity, Codex, Gemini CLI, and other hosts. |
+| [`package.json`](../package.json) / [`.claude-plugin/plugin.json`](../.claude-plugin/plugin.json) / [`.mcp.json`](../.mcp.json) | Plugin manifests for Pi packages (`pi install git:github.com/kizmiz/local-ai`), Claude Code plugins, and generic MCP hosts. |
 
 ---
 
