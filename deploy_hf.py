@@ -960,6 +960,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     km_script = Path(__file__).resolve().parent / "key_manager.py"
     km_db = Path(args.work_dir) / "keys.db"
+    km_audit = Path(args.work_dir) / "audit.jsonl"
     km_cmd: Optional[List[str]] = None
     if args.key_manager:
         km_cmd = [
@@ -978,6 +979,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             str(upstream_port),
             "--model",
             plan.served_model_name,
+            "--audit-log",
+            str(km_audit),
         ]
         log(f"Key Manager command: {' '.join(shlex.quote(x) for x in km_cmd)}")
 
@@ -1069,6 +1072,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "key_manager_ui_url": f"{public_origin}/keys" if args.key_manager else None,
             "key_manager_admin_token": ui_admin_token if args.key_manager else None,
             "key_manager_db": str(km_db) if args.key_manager else None,
+            "key_manager_audit_log": str(km_audit) if args.key_manager else None,
             "key_manager_pid": km_proc.pid if km_proc else None,
             "server_pid": server_proc.pid,
             "tunnel_pid": tunnel_proc.pid if tunnel_proc else None,

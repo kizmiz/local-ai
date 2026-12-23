@@ -39,12 +39,17 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 DEFAULT_DB = "/tmp/local-ai-deploy/keys.db"
+DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB
+DEFAULT_RATE_LIMIT_RPM = 120
+ADMIN_MAX_FAILURES = 5
+ADMIN_LOCKOUT_SECONDS = 60
 HOP_BY_HOP = {
     "connection",
     "keep-alive",
@@ -417,6 +422,96 @@ UI_HTML = r"""<!doctype html>
 """
 
 
+class SlidingWindowLimiter:
+    """Thread-safe per-key sliding-window RPM rate limiter."""
+
+    def __init__(self, rpm: int, window_s: float = 60.0) -> None:
+        self.rpm = max(0, int(rpm))
+        self.window_s = window_s
+        self._lock = threading.Lock()
+        self._events: Dict[int, Deque[float]] = {}
+
+    def allow(self, key_id: int) -> Tuple[bool, int]:
+        if self.rpm <= 0:
+            return True, 0
+        now = time.monotonic()
+        cutoff = now - self.window_s
+        with self._lock:
+            dq = self._events.setdefault(key_id, deque())
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= self.rpm:
+                retry_after = max(1, int(self.window_s - (now - dq[0])) + 1)
+                return False, retry_after
+            dq.append(now)
+            return True, 0
+
+
+class AdminLockout:
+    """Locks out a client IP temporarily after repeated failed admin-token attempts."""
+
+    def __init__(
+        self, max_failures: int = ADMIN_MAX_FAILURES, window_s: float = ADMIN_LOCKOUT_SECONDS
+    ) -> None:
+        self.max_failures = max_failures
+        self.window_s = window_s
+        self._lock = threading.Lock()
+        self._failures: Dict[str, Deque[float]] = {}
+
+    def check_locked(self, client_ip: str) -> int:
+        now = time.monotonic()
+        cutoff = now - self.window_s
+        with self._lock:
+            dq = self._failures.get(client_ip)
+            if not dq:
+                return 0
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                del self._failures[client_ip]
+                return 0
+            if len(dq) >= self.max_failures:
+                return max(1, int(self.window_s - (now - dq[0])) + 1)
+            return 0
+
+    def record_failure(self, client_ip: str) -> None:
+        now = time.monotonic()
+        cutoff = now - self.window_s
+        with self._lock:
+            dq = self._failures.setdefault(client_ip, deque())
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            dq.append(now)
+
+    def clear(self, client_ip: str) -> None:
+        with self._lock:
+            self._failures.pop(client_ip, None)
+
+
+class AuditLogger:
+    """Append-only JSONL audit log (never records prompt text or raw API keys)."""
+
+    def __init__(self, path: Optional[Path]) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if not self.path.exists():
+                self.path.touch()
+            try:
+                self.path.chmod(0o600)
+            except OSError:
+                pass
+
+    def write(self, event: Dict[str, Any]) -> None:
+        if self.path is None:
+            return
+        line = json.dumps(event, separators=(",", ":")) + "\n"
+        with self._lock:
+            with self.path.open("a", encoding="utf-8") as fp:
+                fp.write(line)
+
+
 def make_handler(
     store: KeyStore,
     upstream_host: str,
@@ -424,21 +519,54 @@ def make_handler(
     upstream_api_key: Optional[str],
     admin_token: str,
     model_name: str,
+    *,
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    rate_limit_rpm: int = DEFAULT_RATE_LIMIT_RPM,
+    audit_log_path: Optional[Path] = None,
 ):
+    limiter = SlidingWindowLimiter(rate_limit_rpm)
+    lockout = AdminLockout()
+    audit = AuditLogger(audit_log_path)
+
     class GatewayHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[key_manager] {self.address_string()} - {fmt % args}\n")
 
-        def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
+        def _client_ip(self) -> str:
+            cf_ip = self.headers.get("CF-Connecting-IP", "").strip()
+            if cf_ip:
+                return cf_ip
+            return self.client_address[0] if self.client_address else "unknown"
+
+        def _send_json(
+            self, code: int, obj: Dict[str, Any], *, extra_headers: Optional[Dict[str, str]] = None
+        ) -> None:
             body = json.dumps(obj).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
+
+        def _read_bounded_body(self, limit: int) -> Tuple[Optional[bytes], Optional[Tuple[int, str]]]:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None or raw_len.strip() == "":
+                return b"", None
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return None, (400, "Invalid Content-Length header.")
+            if length < 0:
+                return None, (400, "Negative Content-Length header.")
+            if limit > 0 and length > limit:
+                return None, (413, f"Request body exceeds maximum size of {limit} bytes.")
+            return (self.rfile.read(length) if length > 0 else b""), None
 
         def _extract_bearer(self) -> str:
             auth = self.headers.get("Authorization", "")
@@ -454,6 +582,30 @@ def make_handler(
                 return False
             return hmac.compare_digest(supplied, admin_token)
 
+        def _audit(
+            self,
+            *,
+            path: str,
+            status: int,
+            start_t: float,
+            key_info: Optional[Dict[str, Any]] = None,
+            note: Optional[str] = None,
+        ) -> None:
+            event: Dict[str, Any] = {
+                "ts": utc_now_iso(),
+                "client_ip": self._client_ip(),
+                "method": self.command,
+                "path": path,
+                "status": status,
+                "duration_ms": round((time.perf_counter() - start_t) * 1000.0, 1),
+            }
+            if key_info:
+                event["key_id"] = key_info["id"]
+                event["key_name"] = key_info["name"]
+            if note:
+                event["note"] = note
+            audit.write(event)
+
         def _handle_ui(self) -> None:
             body = UI_HTML.encode("utf-8")
             self.send_response(200)
@@ -466,28 +618,49 @@ def make_handler(
             self.end_headers()
             self.wfile.write(body)
 
-        def _handle_admin_api(self, path: str, method: str) -> None:
+        def _handle_admin_api(self, path: str, method: str, start_t: float) -> None:
+            client_ip = self._client_ip()
+            retry_after = lockout.check_locked(client_ip)
+            if retry_after > 0:
+                self._audit(path=path, status=429, start_t=start_t, note="admin_lockout")
+                self._send_json(
+                    429,
+                    {"error": {"message": "Too many failed admin auth attempts. Try again later.", "type": "rate_limit_error"}},
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return
+
             if not self._is_admin():
+                lockout.record_failure(client_ip)
+                self._audit(path=path, status=401, start_t=start_t, note="admin_auth_failed")
                 self._send_json(
                     401,
                     {"error": {"message": "Invalid or missing admin token.", "type": "authentication_error"}},
                 )
                 return
+            lockout.clear(client_ip)
 
             if method == "GET" and path == "/api/keys":
+                self._audit(path=path, status=200, start_t=start_t, note="admin_list_keys")
                 self._send_json(200, {"model": model_name, "keys": store.list_keys()})
                 return
 
             if method == "POST" and path == "/api/keys":
-                length = int(self.headers.get("Content-Length", "0") or "0")
-                raw = self.rfile.read(length) if length > 0 else b"{}"
+                raw, err = self._read_bounded_body(min(max_body_bytes, 65536))
+                if err is not None:
+                    code, msg = err
+                    self._audit(path=path, status=code, start_t=start_t, note="admin_body_error")
+                    self._send_json(code, {"error": {"message": msg, "type": "invalid_request_error"}})
+                    return
                 try:
-                    data = json.loads(raw.decode("utf-8"))
+                    data = json.loads((raw or b"{}").decode("utf-8"))
                     name = str(data.get("name", "")).strip() or "unnamed"
                     issued = store.issue(name)
                 except Exception as exc:
+                    self._audit(path=path, status=400, start_t=start_t, note="admin_issue_error")
                     self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
                     return
+                self._audit(path=path, status=201, start_t=start_t, key_info=issued, note="admin_issue_key")
                 self._send_json(201, issued)
                 return
 
@@ -495,15 +668,20 @@ def make_handler(
                 parts = path.split("/")
                 if len(parts) == 5 and parts[3]:
                     changed = store.revoke(parts[3])
+                    self._audit(path=path, status=200, start_t=start_t, note=f"admin_revoke:{parts[3]}:{changed}")
                     self._send_json(200, {"revoked": changed})
                     return
 
+            self._audit(path=path, status=404, start_t=start_t)
             self._send_json(404, {"error": {"message": "Not found", "type": "invalid_request_error"}})
 
-        def _proxy_upstream(self, *, require_auth: bool) -> None:
+        def _proxy_upstream(self, *, path: str, require_auth: bool, start_t: float) -> None:
+            key_info: Optional[Dict[str, Any]] = None
             if require_auth:
                 token = self._extract_bearer()
-                if not token or store.verify_and_touch(token) is None:
+                key_info = store.verify_and_touch(token) if token else None
+                if key_info is None:
+                    self._audit(path=path, status=401, start_t=start_t, note="invalid_api_key")
                     self._send_json(
                         401,
                         {
@@ -516,8 +694,28 @@ def make_handler(
                     )
                     return
 
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            body = self.rfile.read(length) if length > 0 else None
+                allowed, retry_after = limiter.allow(int(key_info["id"]))
+                if not allowed:
+                    self._audit(path=path, status=429, start_t=start_t, key_info=key_info, note="rate_limited")
+                    self._send_json(
+                        429,
+                        {
+                            "error": {
+                                "message": f"Rate limit exceeded ({rate_limit_rpm} req/min per key).",
+                                "type": "rate_limit_error",
+                                "code": "rate_limit_exceeded",
+                            }
+                        },
+                        extra_headers={"Retry-After": str(retry_after)},
+                    )
+                    return
+
+            body, err = self._read_bounded_body(max_body_bytes)
+            if err is not None:
+                code, msg = err
+                self._audit(path=path, status=code, start_t=start_t, key_info=key_info, note="body_rejected")
+                self._send_json(code, {"error": {"message": msg, "type": "invalid_request_error"}})
+                return
 
             fwd_headers: Dict[str, str] = {}
             for k, v in self.headers.items():
@@ -530,7 +728,7 @@ def make_handler(
 
             conn = http.client.HTTPConnection(upstream_host, upstream_port, timeout=600)
             try:
-                conn.request(self.command, self.path, body=body, headers=fwd_headers)
+                conn.request(self.command, self.path, body=body or None, headers=fwd_headers)
                 resp = conn.getresponse()
 
                 resp_headers: List[Tuple[str, str]] = []
@@ -573,7 +771,11 @@ def make_handler(
                         self.wfile.flush()
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
+                if require_auth:
+                    self._audit(path=path, status=resp.status, start_t=start_t, key_info=key_info)
             except Exception as exc:
+                if require_auth:
+                    self._audit(path=path, status=502, start_t=start_t, key_info=key_info, note="upstream_error")
                 self._send_json(
                     502,
                     {"error": {"message": f"Upstream inference error: {exc}", "type": "api_error"}},
@@ -582,18 +784,19 @@ def make_handler(
                 conn.close()
 
         def _dispatch(self) -> None:
+            start_t = time.perf_counter()
             path = urlparse(self.path).path
             if self.command == "GET" and path in ("/", "/keys"):
                 self._handle_ui()
                 return
             if path.startswith("/api/keys"):
-                self._handle_admin_api(path, self.command)
+                self._handle_admin_api(path, self.command, start_t)
                 return
             if path in ("/health", "/healthz"):
-                self._proxy_upstream(require_auth=False)
+                self._proxy_upstream(path=path, require_auth=False, start_t=start_t)
                 return
             if path.startswith("/v1/"):
-                self._proxy_upstream(require_auth=True)
+                self._proxy_upstream(path=path, require_auth=True, start_t=start_t)
                 return
             self._send_json(404, {"error": {"message": "Not found", "type": "invalid_request_error"}})
 
@@ -644,6 +847,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Admin token required to unlock the /keys UI and /api/keys routes.",
     )
     p_serve.add_argument("--model", default="", help="Served model name shown in UI curl snippets.")
+    p_serve.add_argument(
+        "--max-body-bytes",
+        type=int,
+        default=DEFAULT_MAX_BODY_BYTES,
+        help="Max HTTP request body size in bytes (0 disables).",
+    )
+    p_serve.add_argument(
+        "--rate-limit-rpm",
+        type=int,
+        default=DEFAULT_RATE_LIMIT_RPM,
+        help="Per-key sliding-window rate limit in requests/minute (0 disables).",
+    )
+    p_serve.add_argument(
+        "--audit-log",
+        default=None,
+        help="Optional JSONL audit log path (metadata only; never logs prompt text or raw keys).",
+    )
 
     args = ap.parse_args(argv)
     store = KeyStore(Path(args.db))
@@ -692,11 +912,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             upstream_api_key=args.upstream_api_key,
             admin_token=admin_token,
             model_name=args.model,
+            max_body_bytes=args.max_body_bytes,
+            rate_limit_rpm=args.rate_limit_rpm,
+            audit_log_path=Path(args.audit_log) if args.audit_log else None,
         )
         srv = http.server.ThreadingHTTPServer((args.host, args.port), handler)
         print(
             f"[key_manager] Listening on http://{args.host}:{args.port} "
-            f"(UI: /keys, upstream: http://{args.upstream_host}:{args.upstream_port}, db: {args.db})",
+            f"(UI: /keys, upstream: http://{args.upstream_host}:{args.upstream_port}, "
+            f"db: {args.db}, rpm={args.rate_limit_rpm}, max_body={args.max_body_bytes}, "
+            f"audit={args.audit_log or 'off'})",
             flush=True,
         )
         try:
