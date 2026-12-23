@@ -130,3 +130,7 @@ Verify with `pi --list-models`.
 ## Why Muse Glimmer 1.5 Fits 20 Agents So Well
 
 `Muse-Glimmer-1.5-30B` uses a hybrid **3:1 local (window 2,048) / global** attention layout with **only 2 KV heads** (`head_dim=128`, 13 global layers). That cuts global KV cache to **~6.5 KiB/token in FP8**—far smaller than typical dense 32B models—so a single 96 GB RTX PRO 6000 can serve 20 concurrent agents with 128K context headroom without thrashing.
+
+## License
+
+This toolkit is licensed under the [Apache License 2.0](./LICENSE). Deployed model weights remain subject to their own licenses and usage policies (for example, `meta-models/Muse-Glimmer-1.5-30B-NVFP4` is released under Apache 2.0 plus the Muse Glimmer Usage Policy).
