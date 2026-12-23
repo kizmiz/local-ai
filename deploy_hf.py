@@ -70,8 +70,9 @@ class GPUInfo:
 
     @property
     def supports_fp8_kv(self) -> bool:
-        # Ada (sm_89), Hopper (sm_90), Blackwell (sm_100/120+)
-        return self.sm >= 89
+        # Default FP8 KV cache on Hopper (sm_90) and Blackwell (sm_100/120+);
+        # Ada (sm_89) Triton attention kernels can reject fp8e4nv dot operands.
+        return self.sm >= 90
 
     @property
     def supports_nvfp4(self) -> bool:
@@ -173,6 +174,11 @@ def detect_gpu(args: argparse.Namespace) -> Optional[GPUInfo]:
 def detect_is_muse_glimmer(model_id: str) -> bool:
     low = model_id.lower()
     return "muse-glimmer" in low or "muse_glimmer" in low
+
+
+def detect_is_gemma4(model_id: str) -> bool:
+    low = model_id.lower()
+    return "gemma-4" in low or "gemma4" in low
 
 
 def detect_is_nvfp4(model_id: str) -> bool:
@@ -285,6 +291,10 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
     if args.engine == "sglang":
         py_cmd = [sys.executable, "-m", "sglang.launch_server"]
         help_text = probe_help_text(py_cmd, dry_run=args.dry_run)
+        if kv_dtype == "fp8":
+            kv_dtype = pick_supported_parser(
+                help_text, ("fp8_e4m3", "fp8", "fp8_e5m2"), "--kv-cache-dtype"
+            ) or "fp8_e4m3"
         cmd = py_cmd + [
             "--model-path",
             model,
@@ -334,6 +344,17 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
             )
             t_parser = args.tool_call_parser or pick_supported_parser(
                 help_text, ("muse", "muse_glimmer"), "--tool-call-parser"
+            )
+            if r_parser and flag_supported(help_text, "--reasoning-parser"):
+                cmd += ["--reasoning-parser", r_parser]
+            if t_parser and flag_supported(help_text, "--tool-call-parser"):
+                cmd += ["--tool-call-parser", t_parser]
+        elif detect_is_gemma4(model):
+            r_parser = args.reasoning_parser or pick_supported_parser(
+                help_text, ("gemma4", "auto"), "--reasoning-parser"
+            )
+            t_parser = args.tool_call_parser or pick_supported_parser(
+                help_text, ("gemma4", "auto"), "--tool-call-parser"
             )
             if r_parser and flag_supported(help_text, "--reasoning-parser"):
                 cmd += ["--reasoning-parser", r_parser]
@@ -521,9 +542,9 @@ def print_plan(plan: DeployPlan) -> None:
 
 
 def install_engine(engine: str, *, dry_run: bool) -> None:
-    pkgs = ["huggingface_hub[cli]", "hf_transfer"]
+    pkgs = ["huggingface_hub", "hf_transfer", "ninja"]
     if engine == "sglang":
-        pkgs.append("sglang[all]")
+        pkgs.append("sglang")
     elif engine == "vllm":
         pkgs.append("vllm")
 
@@ -984,6 +1005,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     merged_env = os.environ.copy()
     merged_env.update(plan.env)
+    # Ensure tools installed in the active venv (e.g. ninja for SGLang JIT kernels) are on PATH
+    bin_dir = str(Path(sys.executable).parent)
+    cur_path = merged_env.get("PATH", "")
+    if bin_dir not in cur_path.split(os.pathsep):
+        merged_env["PATH"] = f"{bin_dir}{os.pathsep}{cur_path}" if cur_path else bin_dir
 
     log(f"Launching {plan.engine} server (log: {server_log}) ...")
     server_fp = server_log.open("w", encoding="utf-8")
