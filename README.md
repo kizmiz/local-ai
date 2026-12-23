@@ -81,6 +81,52 @@ python3 deploy_hf.py \
 - **Built-in queueing:** SGLang exposes OpenAI-compatible routes (`/v1/chat/completions`, `/v1/models`) and queues overflow requests internally when active requests hit `--max-running-requests` (default `28` for `--concurrency 20`), promoting queued requests dynamically with `--schedule-policy lpm`.
 - **`--smoke-test`** checks both that an unauthenticated `/v1/models` call is rejected (`401`/`403`) and that an authenticated completion succeeds. (With `--key-manager`, it issues a temporary test key and revokes it afterward.)
 
+## Connecting Pi (`>=128K` context + auto-compaction at ~`100K`)
+
+Pi reads custom providers from **`~/.pi/agent/models.json`** (not project `.pi/models.json`) and requires all four `cost` fields:
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "local-ai": {
+      "baseUrl": "https://<YOUR_ENDPOINT>/v1",
+      "api": "openai-completions",
+      "apiKey": "$LOCAL_AI_API_KEY",
+      "models": [
+        {
+          "id": "Muse-Glimmer-1.5-30B-NVFP4",
+          "name": "Muse Glimmer 1.5 (Colab/GCP G4)",
+          "contextWindow": 131072,
+          "maxTokens": 8192,
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        }
+      ]
+    }
+  }
+}
+```
+
+In **`~/.pi/agent/settings.json`**, set `reserveTokens = 131072 - 100000 = 31072` so automatic compaction triggers at **~100K tokens used** while keeping the most recent 20K tokens verbatim:
+
+```json
+{
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 31072,
+    "keepRecentTokens": 20000,
+    "modelOverrides": {
+      "local-ai/Muse-Glimmer-1.5-30B-NVFP4": {
+        "reserveTokens": 31072,
+        "keepRecentTokens": 20000
+      }
+    }
+  }
+}
+```
+
+Verify with `pi --list-models`.
+
 ## Why Muse Glimmer 1.5 Fits 20 Agents So Well
 
 `Muse-Glimmer-1.5-30B` uses a hybrid **3:1 local (window 2,048) / global** attention layout with **only 2 KV heads** (`head_dim=128`, 13 global layers). That cuts global KV cache to **~6.5 KiB/token in FP8**—far smaller than typical dense 32B models—so a single 96 GB RTX PRO 6000 can serve 20 concurrent agents with 128K context headroom without thrashing.

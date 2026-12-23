@@ -235,8 +235,9 @@ def flag_supported(help_text: str, flag: str) -> bool:
 
 
 def auto_context_length(model_id: str, gpu: Optional[GPUInfo], concurrency: int) -> int:
+    # Target at least 128K (131,072) on 80GB+ GPUs (e.g., G4 96GB / H100 / A100).
     if not gpu:
-        return 32768
+        return 131072
     total_vram = gpu.vram_gb * gpu.count
     is_muse = detect_is_muse_glimmer(model_id)
     if is_muse:
@@ -245,13 +246,13 @@ def auto_context_length(model_id: str, gpu: Optional[GPUInfo], concurrency: int)
         if total_vram >= 80:
             return 131072 if concurrency >= 16 else 262144
         if total_vram >= 40:
-            return 65536
+            return 131072
         return 32768
     if total_vram >= 80:
-        return 32768 if concurrency >= 16 else 65536
+        return 131072
     if total_vram >= 40:
-        return 16384
-    return 8192
+        return 65536
+    return 16384
 
 
 def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) -> DeployPlan:
