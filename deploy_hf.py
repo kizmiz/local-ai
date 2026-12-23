@@ -774,9 +774,10 @@ def deploy_remote_gcp(args: argparse.Namespace) -> int:
         "--kv-cache-dtype", args.kv_cache_dtype,
         "--quantization", args.quantization,
         "--health-timeout", str(args.health_timeout),
-        "--work-dir", args.work_dir,
         "--tunnel", args.tunnel,
     ]
+    if args.work_dir:
+        forwarded += ["--work-dir", args.work_dir]
     if args.served_model_name:
         forwarded += ["--served-model-name", args.served_model_name]
     if args.context_length:
@@ -897,7 +898,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--health-timeout", type=int, default=900, help="Seconds to wait for /health.")
     p.add_argument("--smoke-test", action="store_true", help="Send a test completion once ready.")
     p.add_argument("--background", action="store_true", help="Leave server running and return immediately after health check.")
-    p.add_argument("--work-dir", default="/tmp/local-ai-deploy", help="Directory for logs and PID files.")
+    p.add_argument(
+        "--work-dir",
+        default=None,
+        help="Directory for logs, keys.db, audit.jsonl, and endpoint.json (auto: /tmp/local-ai-deploy on Colab, /var/lib/local-ai or ~/.local/share/local-ai elsewhere).",
+    )
     p.add_argument("--dry-run", action="store_true", help="Print plan/commands without running anything.")
 
     # Remote GCP launcher options
@@ -915,6 +920,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def default_work_dir(target: str) -> str:
+    if target == "colab":
+        return "/tmp/local-ai-deploy"
+    preferred = Path("/var/lib/local-ai")
+    if (preferred.exists() and os.access(preferred, os.W_OK)) or (
+        not preferred.exists() and os.access(preferred.parent, os.W_OK)
+    ):
+        return str(preferred)
+    return str(Path.home() / ".local" / "share" / "local-ai")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
 
@@ -922,6 +938,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return deploy_remote_gcp(args)
 
     target = detect_target(args.target)
+    if not args.work_dir:
+        args.work_dir = default_work_dir(target)
     use_tunnel = args.tunnel == "cloudflared" or (args.tunnel == "auto" and target == "colab")
     public_host = args.host
     public_port = args.port

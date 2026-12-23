@@ -84,8 +84,8 @@ python3 deploy_hf.py \
   - **Max request body cap:** `--max-body-bytes` (default `10 MiB`, returns HTTP `413`; rejects malformed/negative `Content-Length` with `400`).
   - **Per-key rate limiting:** `--rate-limit-rpm` sliding window (default `120 req/min/key`, returns HTTP `429` with `Retry-After`; `0` disables).
   - **Admin-token brute-force lockout:** Locks out a client IP (`CF-Connecting-IP` or socket IP) for `60s` (`HTTP 429`) after `5` failed admin auth attempts.
-  - **Metadata-only JSONL audit log:** `--audit-log /tmp/local-ai-deploy/audit.jsonl` (enabled automatically by `deploy_hf.py --key-manager`). Records timestamp, IP, key ID/name, route, status, and latency — never prompt text or raw API keys.
-  - On persistent GCP VMs, pass `--work-dir /var/lib/local-ai` so `keys.db`, `endpoint.json`, and `audit.jsonl` survive reboots, and keep port `30000` behind TLS or a private network (Tailscale / VPC / SSH tunnel).
+  - **Metadata-only JSONL audit log:** `--audit-log <work_dir>/audit.jsonl` (enabled automatically by `deploy_hf.py --key-manager`). Records timestamp, IP, key ID/name, route, status, and latency — never prompt text or raw API keys.
+  - **Automatic persistent `--work-dir`:** On Colab, state lives in `/tmp/local-ai-deploy`. Outside Colab (`gcp`/`vm`), `deploy_hf.py` automatically selects `/var/lib/local-ai` when writable (falling back to `~/.local/share/local-ai` for non-root users) so `keys.db`, `endpoint.json`, and `audit.jsonl` survive reboots. Keep port `30000` behind TLS or a private network (Tailscale / VPC / SSH tunnel).
 - **Built-in queueing:** SGLang exposes OpenAI-compatible routes (`/v1/chat/completions`, `/v1/models`) and queues overflow requests internally when active requests hit `--max-running-requests` (default `28` for `--concurrency 20`), promoting queued requests dynamically with `--schedule-policy lpm`.
 - **`--smoke-test`** checks both that an unauthenticated `/v1/models` call is rejected (`401`/`403`) and that an authenticated completion succeeds. (With `--key-manager`, it issues a temporary test key and revokes it afterward.)
 
