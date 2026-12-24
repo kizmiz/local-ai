@@ -98,6 +98,7 @@ class DeployPlan:
     kv_cache_dtype: str
     mem_fraction: float
     chunked_prefill_size: int
+    dflash: bool = False
     docker_image: Optional[str] = None
     docker_container: Optional[str] = None
     env: Dict[str, str] = field(default_factory=dict)
@@ -273,6 +274,14 @@ def auto_context_length(model_id: str, gpu: Optional[GPUInfo], concurrency: int)
     return 16384
 
 
+def should_use_dflash(requested: Optional[bool], is_muse: bool, engine: str, concurrency: int) -> bool:
+    if requested is not None:
+        return bool(requested)
+    # Benchmarked on 96 GB RTX PRO 6000 @ 224K ctx: DFlash-2 is 1.14-2.58x faster at 1-8 users,
+    # crosses over baseline at ~12 users, and trades ~550K BF16 KV tokens for speed.
+    return is_muse and engine == "sglang" and concurrency <= 10
+
+
 def resolve_runtime(requested: str, target: str, engine: str, is_muse: bool) -> str:
     if requested != "auto":
         return requested
@@ -300,6 +309,7 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
     served_name = choose_served_name(model, args.served_model_name)
     tp_size = args.tp_size or (gpu.count if gpu and gpu.count > 1 else 1)
     concurrency = max(1, args.concurrency)
+    use_dflash = should_use_dflash(args.dflash, is_muse, args.engine, concurrency)
     max_running_requests = args.max_running_requests or max(concurrency, int(round(concurrency * 1.4)))
     context_length = args.context_length or auto_context_length(model, gpu, concurrency)
     chunked_prefill_size = args.chunked_prefill_size
@@ -340,14 +350,20 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
             notes.append(
                 f"Muse Glimmer 1.5 native SGLang install is pinned to commit {MUSE_GLIMMER_SGLANG_COMMIT[:8]}."
             )
-    if is_muse and not args.dflash and concurrency >= 12:
+    if is_muse and use_dflash and args.dflash is None:
+        notes.append(
+            f"DFlash-2 speculative decoding is auto-enabled for concurrency={concurrency} (<= 10). "
+            "Pass --no-dflash to disable it for max KV cache headroom or sustained >=12-agent batches."
+        )
+    elif is_muse and not use_dflash and args.dflash is None and concurrency >= 12:
         notes.append(
             "DFlash speculative decoding is OFF by default for high concurrency "
             f"({concurrency} agents). Pass --dflash to enable it for lower-concurrency / single-stream speed."
         )
-    if is_muse and args.dflash and context_length > 65536:
+    if is_muse and use_dflash and context_length > 65536:
         notes.append(
-            "DFlash enabled with >64K context: monitor VRAM headroom; pass --context-length 65536 if OOM occurs."
+            "DFlash-2 with >64K context is verified on 96 GB GPUs (~1.09M BF16 KV tokens / ~4.6 GB headroom at 256K); "
+            "on smaller GPUs pass --context-length 65536 or --no-dflash if OOM occurs."
         )
 
     if args.engine == "sglang":
@@ -438,7 +454,7 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
             if args.tool_call_parser and flag_supported(help_text, "--tool-call-parser"):
                 engine_cmd += ["--tool-call-parser", args.tool_call_parser]
 
-        if args.dflash:
+        if use_dflash:
             drafter = args.draft_model or (DEFAULT_DFLASH_DRAFTER if is_muse else None)
             if not drafter:
                 raise SystemExit("--dflash requires --draft-model for non-Muse-Glimmer models.")
@@ -549,7 +565,7 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
                 if flag_supported(help_text, "--enable-auto-tool-choice"):
                     cmd += ["--enable-auto-tool-choice"]
 
-        if args.dflash:
+        if use_dflash:
             drafter = args.draft_model or (DEFAULT_DFLASH_DRAFTER if is_muse else None)
             if not drafter:
                 raise SystemExit("--dflash requires --draft-model for non-Muse-Glimmer models.")
@@ -588,6 +604,7 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
         kv_cache_dtype=kv_dtype,
         mem_fraction=mem_fraction,
         chunked_prefill_size=chunked_prefill_size,
+        dflash=use_dflash,
         docker_image=docker_image,
         docker_container=docker_container,
         env=env,
@@ -617,6 +634,7 @@ def print_plan(plan: DeployPlan) -> None:
     print(f"Max running reqs    : {plan.max_running_requests}")
     print(f"KV cache dtype      : {plan.kv_cache_dtype}")
     print(f"Mem fraction        : {plan.mem_fraction:.2f}")
+    print(f"DFlash speculative  : {'ON' if plan.dflash else 'OFF'}")
     if plan.env:
         print("Env overrides       :")
         for k, v in plan.env.items():
@@ -692,7 +710,7 @@ def pull_docker_image(image: str) -> None:
     run_cmd(["docker", "pull", image], check=True)
 
 
-def maybe_stage_weights(args: argparse.Namespace, env: Dict[str, str]) -> str:
+def maybe_stage_weights(args: argparse.Namespace, env: Dict[str, str], *, use_dflash: bool = False) -> str:
     """Optionally pre-download model weights (and draft model) onto fast local disk."""
     local_cache = args.cache_dir
     if args.stage_from_drive and Path(args.stage_from_drive).exists():
@@ -711,7 +729,7 @@ def maybe_stage_weights(args: argparse.Namespace, env: Dict[str, str]) -> str:
         merged_env.update(env)
         merged_env.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
         models = [args.model]
-        if args.dflash:
+        if use_dflash:
             drafter = args.draft_model or (
                 DEFAULT_DFLASH_DRAFTER if detect_is_muse_glimmer(args.model) else None
             )
@@ -896,10 +914,12 @@ def _build_forwarded_args(args: argparse.Namespace, remote_target: str) -> List[
         forwarded.append("--install")
     if args.download_first:
         forwarded.append("--download-first")
-    if args.dflash:
+    if args.dflash is True:
         forwarded.append("--dflash")
-        if args.num_speculative_tokens is not None:
-            forwarded += ["--num-speculative-tokens", str(args.num_speculative_tokens)]
+    elif args.dflash is False:
+        forwarded.append("--no-dflash")
+    if args.num_speculative_tokens is not None:
+        forwarded += ["--num-speculative-tokens", str(args.num_speculative_tokens)]
     if args.draft_model:
         forwarded += ["--draft-model", args.draft_model]
     if args.reasoning_parser:
@@ -916,6 +936,11 @@ def _build_forwarded_args(args: argparse.Namespace, remote_target: str) -> List[
         forwarded.append("--key-manager")
     if args.ui_admin_token:
         forwarded += ["--ui-admin-token", args.ui_admin_token]
+    if args.idle_shutdown_minutes and args.idle_shutdown_minutes > 0:
+        forwarded += ["--idle-shutdown-minutes", str(args.idle_shutdown_minutes)]
+    if args.idle_shutdown_cmd:
+        for cmd_str in args.idle_shutdown_cmd:
+            forwarded += ["--idle-shutdown-cmd", cmd_str]
     if args.hf_token:
         forwarded += ["--hf-token", args.hf_token]
     if args.cache_dir:
@@ -1050,7 +1075,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--quantization", default="auto", help="auto, modelopt_fp4, modelopt, fp8, etc.")
     p.add_argument("--mem-fraction", type=float, default=None, help="GPU memory fraction override (default: 0.85 for Muse Glimmer SGLang, 0.88 otherwise).")
     p.add_argument("--chunked-prefill-size", type=int, default=4096)
-    p.add_argument("--dflash", action="store_true", help="Enable DFlash speculative decoding.")
+    p.add_argument(
+        "--dflash",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable DFlash speculative decoding (auto: ON for Muse Glimmer 1.5 SGLang when concurrency <= 10).",
+    )
     p.add_argument("--draft-model", default=None, help="Optional DFlash drafter HF repo ID.")
     p.add_argument("--num-speculative-tokens", type=int, default=None, help="DFlash draft tokens override (default: 16 for Muse Glimmer SGLang, 6 otherwise).")
     p.add_argument("--reasoning-parser", default=None)
@@ -1076,6 +1106,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--ui-admin-token",
         default=os.environ.get("KEY_MANAGER_ADMIN_TOKEN"),
         help="Admin token protecting the /keys Web UI (auto-generated if omitted).",
+    )
+    p.add_argument(
+        "--idle-shutdown-minutes",
+        type=float,
+        default=0.0,
+        help="Shut down gateway + engine after this many minutes without /v1/* traffic (requires --key-manager; 0 disables).",
+    )
+    p.add_argument(
+        "--idle-shutdown-cmd",
+        action="append",
+        default=[],
+        help="Optional command(s) run on idle shutdown after stopping the engine (e.g. cloud VM stop; may be repeated).",
     )
     p.add_argument("--hf-token", default=os.environ.get("HF_TOKEN"), help="HF token for gated repos.")
     p.add_argument("--cache-dir", default=None, help="HF_HOME directory for model weights.")
@@ -1142,6 +1184,14 @@ def default_work_dir(target: str) -> str:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+
+    idle_minutes = float(args.idle_shutdown_minutes or 0.0)
+    if idle_minutes < 0:
+        raise SystemExit("--idle-shutdown-minutes must be >= 0.")
+    if idle_minutes > 0 and not args.key_manager:
+        raise SystemExit(
+            "--idle-shutdown-minutes requires --key-manager so active /v1/* traffic can be tracked."
+        )
 
     if args.gcp_instance:
         return deploy_remote_gcp(args)
@@ -1211,6 +1261,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "--audit-log",
             str(km_audit),
         ]
+        if idle_minutes > 0:
+            km_cmd += ["--idle-shutdown-minutes", str(idle_minutes)]
+            if plan.runtime == "docker" and plan.docker_container:
+                km_cmd += ["--idle-shutdown-cmd", f"docker stop {plan.docker_container}"]
+            for extra_cmd in args.idle_shutdown_cmd:
+                km_cmd += ["--idle-shutdown-cmd", extra_cmd]
         log(f"Key Manager command: {' '.join(shlex.quote(x) for x in km_cmd)}")
 
     if args.dry_run:
@@ -1233,7 +1289,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_cmd(["docker", "rm", "-f", plan.docker_container], check=False, capture=True)
     else:
         ensure_engine_installed(args.engine, model=args.model, force_install=args.install, dry_run=False)
-    maybe_stage_weights(args, plan.env)
+    maybe_stage_weights(args, plan.env, use_dflash=plan.dflash)
 
     work_dir = Path(args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -1272,12 +1328,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if km_cmd is not None:
             if not km_script.exists():
                 raise RuntimeError(f"key_manager.py not found at {km_script}")
+            km_launch_cmd = list(km_cmd)
+            if idle_minutes > 0 and plan.runtime != "docker":
+                km_launch_cmd += ["--idle-shutdown-pid", str(server_proc.pid)]
             km_env = os.environ.copy()
             km_env["UPSTREAM_API_KEY"] = args.api_key or ""
             km_env["KEY_MANAGER_ADMIN_TOKEN"] = ui_admin_token
             km_fp = km_log.open("w", encoding="utf-8")
             km_proc = subprocess.Popen(
-                km_cmd,
+                km_launch_cmd,
                 stdout=km_fp,
                 stderr=subprocess.STDOUT,
                 env=km_env,
@@ -1334,6 +1393,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "key_manager_admin_token": ui_admin_token if args.key_manager else None,
             "key_manager_db": str(km_db) if args.key_manager else None,
             "key_manager_audit_log": str(km_audit) if args.key_manager else None,
+            "idle_shutdown_minutes": idle_minutes if idle_minutes > 0 else None,
+            "dflash": plan.dflash,
             "key_manager_pid": km_proc.pid if km_proc else None,
             "server_pid": server_proc.pid,
             "tunnel_pid": tunnel_proc.pid if tunnel_proc else None,
@@ -1359,6 +1420,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"  Key Manager PID  : {km_proc.pid} (log: {km_log})")
             print(f"  Key Manager UI   : {public_origin}/keys")
             print(f"  UI Admin Token   : {ui_admin_token}")
+            if idle_minutes > 0:
+                print(f"  Idle shutdown    : {idle_minutes:g} min without /v1/* traffic")
             print(
                 f"  Issue via SSH    : python3 {km_script} --db {km_db} issue --name alice"
             )

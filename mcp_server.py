@@ -68,7 +68,9 @@ TOOLS: List[Dict[str, Any]] = [
                 "concurrency": {"type": "integer", "default": 20},
                 "context_length": {"type": "integer", "description": "Optional override (defaults to >=131072 on 80GB+ GPUs)."},
                 "key_manager": {"type": "boolean", "default": True},
-                "dflash": {"type": "boolean", "default": False},
+                "dflash": {"type": "boolean", "description": "Enable/disable DFlash speculative decoding (omit for auto: ON for Muse Glimmer 1.5 SGLang when concurrency <= 10)."},
+                "idle_shutdown_minutes": {"type": "number", "default": 0, "description": "Auto-stop after N idle minutes without /v1/* traffic (0 disables; requires key_manager)."},
+                "idle_shutdown_cmd": {"type": "string", "description": "Optional command run on idle shutdown after stopping the engine."},
                 "gpu_name": {"type": "string"},
                 "gpu_vram_gb": {"type": "number"},
                 "gpu_cc": {"type": "string", "description": "Compute capability, e.g. 12.0 or 8.9"},
@@ -95,7 +97,9 @@ TOOLS: List[Dict[str, Any]] = [
                 "context_length": {"type": "integer"},
                 "kv_cache_dtype": {"type": "string", "default": "auto"},
                 "key_manager": {"type": "boolean", "default": True},
-                "dflash": {"type": "boolean", "default": False},
+                "dflash": {"type": "boolean", "description": "Enable/disable DFlash speculative decoding (omit for auto: ON for Muse Glimmer 1.5 SGLang when concurrency <= 10)."},
+                "idle_shutdown_minutes": {"type": "number", "default": 0, "description": "Auto-stop after N idle minutes without /v1/* traffic (0 disables; requires key_manager)."},
+                "idle_shutdown_cmd": {"type": "string", "description": "Optional command run on idle shutdown after stopping the engine."},
                 "install": {"type": "boolean", "default": False},
                 "tunnel": {"type": "string", "enum": ["auto", "none", "cloudflared"], "default": "auto"},
                 "smoke_test": {"type": "boolean", "default": True},
@@ -229,8 +233,14 @@ def _call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             cmd += ["--docker-image", args["docker_image"]]
         if args.get("key_manager", True):
             cmd.append("--key-manager")
-        if args.get("dflash"):
+        if args.get("dflash") is True:
             cmd.append("--dflash")
+        elif args.get("dflash") is False:
+            cmd.append("--no-dflash")
+        if args.get("idle_shutdown_minutes"):
+            cmd += ["--idle-shutdown-minutes", str(args["idle_shutdown_minutes"])]
+        if args.get("idle_shutdown_cmd"):
+            cmd += ["--idle-shutdown-cmd", args["idle_shutdown_cmd"]]
         if args.get("gpu_name"):
             cmd += ["--gpu-name", args["gpu_name"]]
         if args.get("gpu_vram_gb") is not None:
@@ -267,8 +277,14 @@ def _call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             cmd += ["--docker-image", args["docker_image"]]
         if args.get("key_manager", True):
             cmd.append("--key-manager")
-        if args.get("dflash"):
+        if args.get("dflash") is True:
             cmd.append("--dflash")
+        elif args.get("dflash") is False:
+            cmd.append("--no-dflash")
+        if args.get("idle_shutdown_minutes"):
+            cmd += ["--idle-shutdown-minutes", str(args["idle_shutdown_minutes"])]
+        if args.get("idle_shutdown_cmd"):
+            cmd += ["--idle-shutdown-cmd", args["idle_shutdown_cmd"]]
         if args.get("install"):
             cmd.append("--install")
         if args.get("smoke_test", True):

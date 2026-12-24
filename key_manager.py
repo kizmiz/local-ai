@@ -35,7 +35,10 @@ import http.server
 import json
 import os
 import secrets
+import shlex
+import signal
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -512,6 +515,35 @@ class AuditLogger:
                 fp.write(line)
 
 
+class IdleTracker:
+    """Thread-safe tracker for /v1/* inactivity (ignores /health probes)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last_activity = time.monotonic()
+        self._active_requests = 0
+
+    def touch(self) -> None:
+        with self._lock:
+            self._last_activity = time.monotonic()
+
+    def request_started(self) -> None:
+        with self._lock:
+            self._active_requests += 1
+            self._last_activity = time.monotonic()
+
+    def request_finished(self) -> None:
+        with self._lock:
+            self._active_requests = max(0, self._active_requests - 1)
+            self._last_activity = time.monotonic()
+
+    def snapshot(self) -> Tuple[int, float]:
+        with self._lock:
+            if self._active_requests > 0:
+                return self._active_requests, 0.0
+            return 0, max(0.0, time.monotonic() - self._last_activity)
+
+
 def make_handler(
     store: KeyStore,
     upstream_host: str,
@@ -523,6 +555,7 @@ def make_handler(
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     rate_limit_rpm: int = DEFAULT_RATE_LIMIT_RPM,
     audit_log_path: Optional[Path] = None,
+    idle_tracker: Optional[IdleTracker] = None,
 ):
     limiter = SlidingWindowLimiter(rate_limit_rpm)
     lockout = AdminLockout()
@@ -639,6 +672,8 @@ def make_handler(
                 )
                 return
             lockout.clear(client_ip)
+            if idle_tracker is not None:
+                idle_tracker.touch()
 
             if method == "GET" and path == "/api/keys":
                 self._audit(path=path, status=200, start_t=start_t, note="admin_list_keys")
@@ -727,6 +762,9 @@ def make_handler(
                 fwd_headers["Authorization"] = f"Bearer {upstream_api_key}"
 
             conn = http.client.HTTPConnection(upstream_host, upstream_port, timeout=600)
+            tracked = require_auth and idle_tracker is not None
+            if tracked:
+                idle_tracker.request_started()
             try:
                 conn.request(self.command, self.path, body=body or None, headers=fwd_headers)
                 resp = conn.getresponse()
@@ -789,6 +827,8 @@ def make_handler(
                 except (BrokenPipeError, ConnectionResetError):
                     pass
             finally:
+                if tracked:
+                    idle_tracker.request_finished()
                 conn.close()
 
         def _dispatch(self) -> None:
@@ -872,6 +912,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="Optional JSONL audit log path (metadata only; never logs prompt text or raw keys).",
     )
+    p_serve.add_argument(
+        "--idle-shutdown-minutes",
+        type=float,
+        default=0.0,
+        help="Shut down cleanly after this many minutes without /v1/* traffic (0 disables; ignores /health).",
+    )
+    p_serve.add_argument(
+        "--idle-shutdown-pid",
+        type=int,
+        default=None,
+        help="Optional upstream server PID to SIGTERM on idle shutdown.",
+    )
+    p_serve.add_argument(
+        "--idle-shutdown-cmd",
+        action="append",
+        default=[],
+        help="Optional command(s) executed on idle shutdown (parsed without shell; may be repeated).",
+    )
 
     args = ap.parse_args(argv)
     store = KeyStore(Path(args.db))
@@ -913,6 +971,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             raise SystemExit(
                 "--admin-token (or KEY_MANAGER_ADMIN_TOKEN) is required so the /keys UI is not exposed publicly."
             )
+        idle_minutes = float(args.idle_shutdown_minutes or 0.0)
+        if idle_minutes < 0:
+            raise SystemExit("--idle-shutdown-minutes must be >= 0.")
+        audit_path = Path(args.audit_log) if args.audit_log else None
+        idle_tracker = IdleTracker() if idle_minutes > 0 else None
         handler = make_handler(
             store=store,
             upstream_host=args.upstream_host,
@@ -922,14 +985,68 @@ def main(argv: Optional[List[str]] = None) -> int:
             model_name=args.model,
             max_body_bytes=args.max_body_bytes,
             rate_limit_rpm=args.rate_limit_rpm,
-            audit_log_path=Path(args.audit_log) if args.audit_log else None,
+            audit_log_path=audit_path,
+            idle_tracker=idle_tracker,
         )
         srv = http.server.ThreadingHTTPServer((args.host, args.port), handler)
+        stop_event = threading.Event()
+        if idle_tracker is not None:
+            threshold_s = idle_minutes * 60.0
+            poll_s = min(30.0, max(0.5, threshold_s / 10.0))
+
+            def _idle_watchdog() -> None:
+                while not stop_event.wait(poll_s):
+                    active, idle_s = idle_tracker.snapshot()
+                    if active == 0 and idle_s >= threshold_s:
+                        sys.stderr.write(
+                            f"[key_manager] Idle for {idle_s / 60.0:.2f} min with 0 active requests; shutting down.\n"
+                        )
+                        sys.stderr.flush()
+                        if audit_path is not None:
+                            AuditLogger(audit_path).write(
+                                {
+                                    "ts": utc_now_iso(),
+                                    "client_ip": "system",
+                                    "method": "SYSTEM",
+                                    "path": "/__idle_shutdown__",
+                                    "status": 0,
+                                    "duration_ms": round(idle_s * 1000.0, 1),
+                                    "note": f"idle_shutdown:{idle_minutes:g}m",
+                                }
+                            )
+                        if args.idle_shutdown_pid:
+                            try:
+                                os.kill(args.idle_shutdown_pid, signal.SIGTERM)
+                            except ProcessLookupError:
+                                pass
+                            except OSError as exc:
+                                sys.stderr.write(
+                                    f"[key_manager] Failed to SIGTERM pid {args.idle_shutdown_pid}: {exc}\n"
+                                )
+                                sys.stderr.flush()
+                        for raw_cmd in args.idle_shutdown_cmd:
+                            argv_cmd = shlex.split(raw_cmd)
+                            if not argv_cmd:
+                                continue
+                            try:
+                                subprocess.run(argv_cmd, check=False, timeout=120)
+                            except Exception as exc:
+                                sys.stderr.write(
+                                    f"[key_manager] Idle shutdown command failed ({raw_cmd!r}): {exc}\n"
+                                )
+                                sys.stderr.flush()
+                        srv.shutdown()
+                        return
+
+            watchdog = threading.Thread(target=_idle_watchdog, name="idle-watchdog", daemon=True)
+            watchdog.start()
+
         print(
             f"[key_manager] Listening on http://{args.host}:{args.port} "
             f"(UI: /keys, upstream: http://{args.upstream_host}:{args.upstream_port}, "
             f"db: {args.db}, rpm={args.rate_limit_rpm}, max_body={args.max_body_bytes}, "
-            f"audit={args.audit_log or 'off'})",
+            f"audit={args.audit_log or 'off'}, "
+            f"idle_shutdown={f'{idle_minutes:g}m' if idle_minutes > 0 else 'off'})",
             flush=True,
         )
         try:
@@ -937,6 +1054,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         except KeyboardInterrupt:
             pass
         finally:
+            stop_event.set()
             srv.server_close()
         return 0
 

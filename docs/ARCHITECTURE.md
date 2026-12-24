@@ -235,7 +235,9 @@ Pi `1.11.0` reads custom OpenAI-compatible providers from **`~/.pi/agent/models.
 | `--context-length` | auto (`131072` on ≥80 GB) | Max sequence length override |
 | `--kv-cache-dtype` | auto (`bf16` for Muse Glimmer SGLang; `fp8_e4m3`/`fp8` on `sm_90+` others) | KV cache precision |
 | `--mem-fraction` | auto (`0.85` for Muse Glimmer SGLang; `0.88` others) | GPU memory utilization fraction |
-| `--dflash` | off | Enable DFlash speculative decoding (`16` draft tokens + BF16 draft cache on Muse Glimmer) |
+| `--dflash` / `--no-dflash` | auto (ON for Muse Glimmer 1.5 SGLang when `concurrency <= 10`) | Enable/disable DFlash-2 speculative decoding (`16` draft tokens + BF16 draft cache on Muse Glimmer) |
+| `--idle-shutdown-minutes` | `0` (disabled) | Stop gateway + engine after N minutes without `/v1/*` traffic (requires `--key-manager`; ignores `/health`) |
+| `--idle-shutdown-cmd` | none | Optional command(s) run on idle shutdown after stopping the engine (e.g., cloud instance stop) |
 | `--key-manager` | off | Run `key_manager.py` proxy + `/keys` UI + SSH CLI |
 | `--ui-admin-token` | auto-generated | Admin token for `/keys` UI |
 | `--api-key` | auto-generated on Colab/GCP | Bearer API key (single-key mode) or internal upstream key (`--key-manager` mode) |
