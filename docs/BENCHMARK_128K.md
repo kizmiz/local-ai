@@ -47,6 +47,23 @@ With `--context-length 262144 --mem-fraction-static 0.90 --max-running-requests 
 
 *(Cold `223,138`-token warmup once: `73.44s`; subsequent cache hits: `0.53–0.57s`.)*
 
+## DFlash-2 Speculative Decoding at `256K` Window (`~224K` ctx, 1–16 users)
+
+![Muse Glimmer 1.5 256K DFlash-2 vs No-DFlash](./assets/muse_glimmer_256k_dflash_comparison.png)
+
+Tested on the official digest-pinned `lmsysorg/sglang:dev-muse-glimmer-15@sha256:b3bf08e7...` image with `--dflash` (`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`, `DFlash2DraftModel`, `16` draft tokens, BF16 draft KV cache, `mem_fraction=0.90`). Measured KV pool: **`1,091,583` BF16 tokens** (`92,580 / 97,887 MiB`, `4.61 GB` headroom). Avg accept length: **`~5.3–6.4` tok/step**.
+
+| Users | OK | Base Decode/User | **DFlash-2 Decode/User** | **Speedup** | Combined Decode (Base → DFlash-2) | TTFT p50 (Base → DFlash-2) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | 1/1 | 70.0 | **180.3** | **2.58×** | 70 → **180** | 1.06s → 1.93s |
+| 2 | 2/2 | 66.5 | **168.3** | **2.53×** | 133 → **337** | 1.42s → **1.36s** |
+| 4 | 4/4 | 64.1 | **103.5** | **1.61×** | 257 → **414** | 2.29s → **2.03s** |
+| 8 | 8/8 | 53.8 | **61.5** | **1.14×** | 430 → **492** | 3.80s → **3.68s** |
+| 12 | 12/12 | 47.4 | 47.2 | **1.00×** | **569** → 567 | **5.29s** → 5.48s |
+| 16 | 16/16 | **41.7** | 33.6 | **0.81×** | **667** → 538 | **6.80s** → 7.23s |
+
+**Takeaway:** Enable `--dflash` for a ~10-person engineering team (staggered 1–8 concurrent requests see **`1.14×–2.58×`** faster lossless decode). Disable it only for sustained 12–20 concurrent batch agents or when the extra ~550K BF16 KV tokens are needed.
+
 ## Key Findings
 - **100% success rate (`0` errors)** across all 126 benchmark requests.
 - **Single-user short-prompt peak** observed in SGLang logs: **`155.3 tok/s`**.
