@@ -8,8 +8,8 @@ description: Deploy Muse Glimmer 1.5 or any Hugging Face LLM onto Google Colab (
 Use this skill when deploying, securing, benchmarking, or connecting coding agents to an OpenAI-compatible Hugging Face inference endpoint on Colab or GCP VMs (intended for **small, trusted teams**).
 
 ## Default Stack
-- **Model:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (ungated; hybrid 3:1 SWA, ~6.5 KiB/tok global FP8 KV cache).
-- **Engine:** `sglang` (auto-routes `sm_120` NVFP4 via `flashinfer_cutlass`, `--schedule-policy lpm`, `--chunked-prefill-size 4096`, `--max-running-requests 28` for 20 concurrent agents, `fp8_e4m3` KV cache on `sm_90+`).
+- **Model:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (ungated; hybrid 3:1 SWA, ~13 KiB/tok global BF16 KV cache).
+- **Engine:** `sglang` — uses digest-pinned Docker (`lmsysorg/sglang:dev-muse-glimmer-15@sha256:b3bf08e765265b5e5e49a33d1f04e3d335a04dc5b46076f66043c7ab0383e587`) on non-Colab VMs (`--runtime auto|native|docker`, `--docker-image`), and pinned commit `871b8b40` on Colab. Muse Glimmer defaults: `bf16` KV cache, `mem-fraction-static 0.85`, `--language-model-only` (NVFP4), no `flashinfer` overrides, `--dflash` uses `16` draft tokens + BF16 draft cache. Non-Muse models keep `sm_120` `flashinfer_cutlass` + `fp8_e4m3` on `sm_90+`.
 - **Context length:** Defaults to `131072` (128K) on 80 GB+ GPUs (`262144` when `<16` agents on Muse Glimmer 1.5).
 - **Auth & Queueing:** Enable `--key-manager` so SGLang binds privately to `127.0.0.1:30001` and `key_manager.py` fronts `0.0.0.0:30000` with SHA-256 Bearer keys, `/keys` admin UI, SSH CLI, body cap (`10 MiB`), per-key RPM limiter (`120/min`), admin IP lockout (`5` fails/`60s`), and metadata-only `audit.jsonl`.
 - **State directory:** Auto-selected (`/tmp/local-ai-deploy` on Colab; `/var/lib/local-ai` or `~/.local/share/local-ai` on GCP/VMs).

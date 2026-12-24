@@ -62,6 +62,8 @@ TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "model": {"type": "string", "description": "Hugging Face repo ID (default: meta-models/Muse-Glimmer-1.5-30B-NVFP4)."},
                 "engine": {"type": "string", "enum": ["sglang", "vllm"], "default": "sglang"},
+                "runtime": {"type": "string", "enum": ["auto", "native", "docker"], "default": "auto"},
+                "docker_image": {"type": "string", "description": "Optional Docker image override when runtime=docker."},
                 "target": {"type": "string", "enum": ["auto", "colab", "gcp", "vm"], "default": "auto"},
                 "concurrency": {"type": "integer", "default": 20},
                 "context_length": {"type": "integer", "description": "Optional override (defaults to >=131072 on 80GB+ GPUs)."},
@@ -83,6 +85,8 @@ TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "model": {"type": "string", "default": "meta-models/Muse-Glimmer-1.5-30B-NVFP4"},
                 "engine": {"type": "string", "enum": ["sglang", "vllm"], "default": "sglang"},
+                "runtime": {"type": "string", "enum": ["auto", "native", "docker"], "default": "auto"},
+                "docker_image": {"type": "string"},
                 "concurrency": {"type": "integer", "default": 20},
                 "context_length": {"type": "integer"},
                 "kv_cache_dtype": {"type": "string", "default": "auto"},
@@ -201,12 +205,20 @@ def _call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             cmd += ["--model", args["model"]]
         if args.get("engine"):
             cmd += ["--engine", args["engine"]]
+        if args.get("runtime"):
+            cmd += ["--runtime", args["runtime"]]
+        if args.get("docker_image"):
+            cmd += ["--docker-image", args["docker_image"]]
         if args.get("target"):
             cmd += ["--target", args["target"]]
         if args.get("concurrency") is not None:
             cmd += ["--concurrency", str(args["concurrency"])]
         if args.get("context_length"):
             cmd += ["--context-length", str(args["context_length"])]
+        if args.get("runtime"):
+            cmd += ["--runtime", args["runtime"]]
+        if args.get("docker_image"):
+            cmd += ["--docker-image", args["docker_image"]]
         if args.get("key_manager", True):
             cmd.append("--key-manager")
         if args.get("dflash"):
@@ -233,6 +245,10 @@ def _call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         ]
         if args.get("context_length"):
             cmd += ["--context-length", str(args["context_length"])]
+        if args.get("runtime"):
+            cmd += ["--runtime", args["runtime"]]
+        if args.get("docker_image"):
+            cmd += ["--docker-image", args["docker_image"]]
         if args.get("key_manager", True):
             cmd.append("--key-manager")
         if args.get("dflash"):

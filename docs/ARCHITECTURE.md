@@ -137,14 +137,18 @@ flowchart TD
 - **Hardware:** Google Colab/GCP **G4** uses the **NVIDIA RTX PRO 6000 Blackwell Server Edition** (96 GB GDDR7 ECC, ~1.6 TB/s memory bandwidth, `sm_120`, native FP8 and NVFP4 Tensor Cores).
 - **Model:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (ungated on Hugging Face, Apache 2.0 + Muse Glimmer Usage Policy).
   - Hybrid **3:1 local (`window=2,048`) / global** attention (52 layers total, only **13 global layers**) with **2 KV heads** (`head_dim=128`).
-  - Global KV footprint in **FP8** is only **`2 × 13 × 2 × 128 × 1 B = 6.5 KiB/token`** — dramatically smaller than a typical dense 32B model (e.g., Qwen3-32B uses `128 KiB/token` in FP8).
-  - Result: 20 concurrent agents fit comfortably at **`131,072` (128K)** context length with ample headroom.
+  - Global KV footprint in **BF16** is only **`2 × 13 × 2 × 128 × 2 B = 13 KiB/token`** (+ ~80 MiB/req fixed for the 39 sliding-window local layers) — dramatically smaller than a typical dense 32B model (e.g., Qwen3-32B uses `128 KiB/token` in FP8).
+  - Result: 20 concurrent agents fit comfortably at **`131,072` (128K)** context length with **BF16 KV cache** and zero FP8 KV precision risk.
+- **Pinned SGLang dev builds:**
+  - Non-Colab VMs (`--runtime auto` → `docker`): `lmsysorg/sglang:dev-muse-glimmer-15@sha256:b3bf08e765265b5e5e49a33d1f04e3d335a04dc5b46076f66043c7ab0383e587` (pulled before the health timeout starts; container name recorded in `endpoint.json`).
+  - Colab (`--runtime auto` → `native`): SGLang git commit `871b8b40bbc70334b8384e1d7f8f60dcc05a7b00`.
 - **Engine flags tuned for 20 agents:**
   - `--schedule-policy lpm` (Longest Prefix Match): groups agents sharing identical system prompts/tool schemas to maximize RadixAttention cache reuse.
   - `--chunked-prefill-size 4096`: prevents a large tool-output prefill from stalling token decode for the other 19 agents.
   - `--max-running-requests` = `max(concurrency, round(concurrency * 1.4))` (`28` for `20` agents): absorbs bursts while SGLang queues any overflow internally (`#queue-req`).
-  - `--fp4-gemm-backend flashinfer_cutlass` + `--attention-backend flashinfer` on `sm_120` (SGLang) and `VLLM_ATTENTION_BACKEND=FLASHINFER` (vLLM): avoids `sm_100` grouped-GEMM mismatches on Blackwell workstation silicon.
-  - **Speculative decoding (`--dflash`) is OFF by default** at high concurrency (`>= 12`), because extra draft/verify FLOPs can reduce aggregate TPS at batch size 20. Pass `--dflash` to enable `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` for low-concurrency / single-stream speed.
+  - **Muse Glimmer 1.5 SGLang defaults:** `--kv-cache-dtype bf16`, `--mem-fraction-static 0.85`, `--language-model-only` (for NVFP4, skips the 1.8B ViT-G/14 vision encoder), and **no `flashinfer` overrides** (the pinned dev build manages its own kernels).
+  - **Non-Muse FP4/FP8 on `sm_120`:** Still routes via `--fp4-gemm-backend flashinfer_cutlass` + `--attention-backend flashinfer` (SGLang) and `VLLM_ATTENTION_BACKEND=FLASHINFER` (vLLM).
+  - **Speculative decoding (`--dflash`) is OFF by default** at high concurrency (`>= 12`). Pass `--dflash` to enable `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` with **`16` draft tokens** and **BF16 draft KV cache** (keeps `131072` context default; pass `--context-length 65536` if VRAM is tight).
 
 ### Context Length Defaults (`auto_context_length`)
 | GPU Total VRAM | Muse Glimmer 1.5 | Other Models |
@@ -224,10 +228,13 @@ Pi `1.11.0` reads custom OpenAI-compatible providers from **`~/.pi/agent/models.
 | :--- | :--- | :--- |
 | `--model` | `meta-models/Muse-Glimmer-1.5-30B-NVFP4` | Any Hugging Face repo ID or local path |
 | `--engine` | `sglang` | `sglang` or `vllm` |
+| `--runtime` | `auto` | `docker` (digest-pinned Muse Glimmer on VMs), `native` (Colab/others), or `auto` |
+| `--docker-image` | auto | Override Docker image for `--runtime docker` |
 | `--concurrency` | `20` | Target concurrent users/agents |
 | `--context-length` | auto (`131072` on ≥80 GB) | Max sequence length override |
-| `--kv-cache-dtype` | auto (`fp8_e4m3` / `fp8` on `sm_90+`) | KV cache precision |
-| `--dflash` | off | Enable DFlash speculative decoding |
+| `--kv-cache-dtype` | auto (`bf16` for Muse Glimmer SGLang; `fp8_e4m3`/`fp8` on `sm_90+` others) | KV cache precision |
+| `--mem-fraction` | auto (`0.85` for Muse Glimmer SGLang; `0.88` others) | GPU memory utilization fraction |
+| `--dflash` | off | Enable DFlash speculative decoding (`16` draft tokens + BF16 draft cache on Muse Glimmer) |
 | `--key-manager` | off | Run `key_manager.py` proxy + `/keys` UI + SSH CLI |
 | `--ui-admin-token` | auto-generated | Admin token for `/keys` UI |
 | `--api-key` | auto-generated on Colab/GCP | Bearer API key (single-key mode) or internal upstream key (`--key-manager` mode) |

@@ -157,7 +157,12 @@ Verify with `pi --list-models`.
 
 ## Why Muse Glimmer 1.5 Fits 20 Agents So Well
 
-`Muse-Glimmer-1.5-30B` uses a hybrid **3:1 local (window 2,048) / global** attention layout with **only 2 KV heads** (`head_dim=128`, 13 global layers). That cuts global KV cache to **~6.5 KiB/token in FP8**—far smaller than typical dense 32B models—so a single 96 GB RTX PRO 6000 can serve 20 concurrent agents with 128K context headroom without thrashing.
+`Muse-Glimmer-1.5-30B` uses a hybrid **3:1 local (window 2,048) / global** attention layout with **only 2 KV heads** (`head_dim=128`, 13 global layers). Even with a **BF16 KV cache**, global KV memory is only **~13 KiB/token** (plus a tiny fixed ~80 MiB/request for the 39 local SWA layers)—so a single 96 GB RTX PRO 6000 serves 20 concurrent agents with 128K context headroom without FP8 KV precision risk.
+
+### Pinned SGLang Development Builds
+- **GCP / other VMs (`--runtime auto` → `docker`):** Uses digest-pinned `lmsysorg/sglang:dev-muse-glimmer-15@sha256:b3bf08e765265b5e5e49a33d1f04e3d335a04dc5b46076f66043c7ab0383e587` (pulls before the health timeout starts; override with `--docker-image` or `--runtime native`).
+- **Colab (`--runtime auto` → `native`):** Installs SGLang from pinned commit `871b8b40bbc70334b8384e1d7f8f60dcc05a7b00`.
+- **Muse Glimmer 1.5 SGLang defaults:** BF16 KV cache, `mem-fraction-static 0.85`, `--language-model-only` (for NVFP4, skips the 1.8B ViT vision encoder), no `flashinfer` overrides, and with `--dflash`: `16` draft tokens + BF16 draft KV cache (keeps `131072` context unless overridden with `--context-length 65536`).
 
 ## License
 

@@ -47,6 +47,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 DEFAULT_MODEL = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
 DEFAULT_DFLASH_DRAFTER = "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
 DEFAULT_PORT = 30000
+MUSE_GLIMMER_SGLANG_COMMIT = "871b8b40bbc70334b8384e1d7f8f60dcc05a7b00"
+MUSE_GLIMMER_SGLANG_IMAGE = (
+    "lmsysorg/sglang:dev-muse-glimmer-15@"
+    "sha256:b3bf08e765265b5e5e49a33d1f04e3d335a04dc5b46076f66043c7ab0383e587"
+)
 
 
 @dataclass
@@ -82,6 +87,7 @@ class GPUInfo:
 @dataclass
 class DeployPlan:
     target: str
+    runtime: str
     engine: str
     model: str
     served_model_name: str
@@ -92,6 +98,8 @@ class DeployPlan:
     kv_cache_dtype: str
     mem_fraction: float
     chunked_prefill_size: int
+    docker_image: Optional[str] = None
+    docker_container: Optional[str] = None
     env: Dict[str, str] = field(default_factory=dict)
     command: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
@@ -242,7 +250,7 @@ def auto_context_length(model_id: str, gpu: Optional[GPUInfo], concurrency: int)
     is_muse = detect_is_muse_glimmer(model_id)
     if is_muse:
         # Muse Glimmer 1.5 uses hybrid 3:1 local(2048)/global SWA with only 2 KV heads,
-        # so global KV footprint is tiny (~6.5 KiB/tok in FP8).
+        # so global KV footprint is tiny (~13 KiB/tok in BF16).
         if total_vram >= 80:
             return 131072 if concurrency >= 16 else 262144
         if total_vram >= 40:
@@ -255,18 +263,46 @@ def auto_context_length(model_id: str, gpu: Optional[GPUInfo], concurrency: int)
     return 16384
 
 
+def resolve_runtime(requested: str, target: str, engine: str, is_muse: bool) -> str:
+    if requested != "auto":
+        return requested
+    # Muse Glimmer 1.5 on non-Colab VMs uses the digest-pinned dev Docker image.
+    if target != "colab" and engine == "sglang" and is_muse:
+        return "docker"
+    return "native"
+
+
 def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) -> DeployPlan:
     model = args.model
     is_muse = detect_is_muse_glimmer(model)
     is_nvfp4 = detect_is_nvfp4(model)
     is_fp8 = detect_is_fp8(model)
+    runtime = resolve_runtime(args.runtime, target, args.engine, is_muse)
+    docker_image: Optional[str] = None
+    docker_container: Optional[str] = None
+    if runtime == "docker":
+        if args.engine != "sglang":
+            raise SystemExit("--runtime docker is currently supported for --engine sglang.")
+        docker_image = args.docker_image or (MUSE_GLIMMER_SGLANG_IMAGE if is_muse else "lmsysorg/sglang:latest")
+        docker_container = f"local-ai-{args.engine}-{args.port}"
+
     served_name = choose_served_name(model, args.served_model_name)
     tp_size = args.tp_size or (gpu.count if gpu and gpu.count > 1 else 1)
     concurrency = max(1, args.concurrency)
     max_running_requests = args.max_running_requests or max(concurrency, int(round(concurrency * 1.4)))
     context_length = args.context_length or auto_context_length(model, gpu, concurrency)
     chunked_prefill_size = args.chunked_prefill_size
-    mem_fraction = args.mem_fraction
+    if args.mem_fraction is not None:
+        mem_fraction = args.mem_fraction
+    elif is_muse and args.engine == "sglang":
+        mem_fraction = 0.85
+    else:
+        mem_fraction = 0.88
+    num_spec_tokens = (
+        args.num_speculative_tokens
+        if args.num_speculative_tokens is not None
+        else (16 if (is_muse and args.engine == "sglang") else 6)
+    )
     notes: List[str] = []
     env: Dict[str, str] = {}
 
@@ -278,25 +314,43 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
 
     if args.kv_cache_dtype != "auto":
         kv_dtype = args.kv_cache_dtype
+    elif is_muse and args.engine == "sglang":
+        # Muse Glimmer 1.5 global KV is only ~13 KiB/tok in BF16 (13 global layers, 2 KV heads).
+        kv_dtype = "bf16"
     elif gpu and gpu.supports_fp8_kv:
         kv_dtype = "fp8"
     else:
         kv_dtype = "auto"
 
+    if is_muse and args.engine == "sglang":
+        if runtime == "docker":
+            notes.append(f"Using digest-pinned Muse Glimmer 1.5 Docker image: {docker_image}")
+        else:
+            notes.append(
+                f"Muse Glimmer 1.5 native SGLang install is pinned to commit {MUSE_GLIMMER_SGLANG_COMMIT[:8]}."
+            )
     if is_muse and not args.dflash and concurrency >= 12:
         notes.append(
             "DFlash speculative decoding is OFF by default for high concurrency "
             f"({concurrency} agents). Pass --dflash to enable it for lower-concurrency / single-stream speed."
         )
+    if is_muse and args.dflash and context_length > 65536:
+        notes.append(
+            "DFlash enabled with >64K context: monitor VRAM headroom; pass --context-length 65536 if OOM occurs."
+        )
 
     if args.engine == "sglang":
-        py_cmd = [sys.executable, "-m", "sglang.launch_server"]
-        help_text = probe_help_text(py_cmd, dry_run=args.dry_run)
+        if runtime == "docker":
+            py_cmd = ["python3", "-m", "sglang.launch_server"]
+            help_text = ""  # Avoid probing before Docker image is pulled
+        else:
+            py_cmd = [sys.executable, "-m", "sglang.launch_server"]
+            help_text = probe_help_text(py_cmd, dry_run=args.dry_run)
         if kv_dtype == "fp8":
             kv_dtype = pick_supported_parser(
                 help_text, ("fp8_e4m3", "fp8", "fp8_e5m2"), "--kv-cache-dtype"
             ) or "fp8_e4m3"
-        cmd = py_cmd + [
+        engine_cmd = py_cmd + [
             "--model-path",
             model,
             "--served-model-name",
@@ -318,26 +372,32 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
         ]
 
         if flag_supported(help_text, "--schedule-policy"):
-            cmd += ["--schedule-policy", "lpm"]
+            engine_cmd += ["--schedule-policy", "lpm"]
 
         if kv_dtype != "auto":
-            cmd += ["--kv-cache-dtype", kv_dtype]
+            engine_cmd += ["--kv-cache-dtype", kv_dtype]
 
-        if gpu and gpu.is_blackwell_workstation and (is_nvfp4 or is_fp8):
+        if is_muse and is_nvfp4 and flag_supported(help_text, "--language-model-only"):
+            engine_cmd += ["--language-model-only"]
+            notes.append("Muse Glimmer 1.5 NVFP4: passing --language-model-only (skips 1.8B ViT vision encoder).")
+
+        # Only apply flashinfer overrides for non-Muse FP4/FP8 models on sm_120;
+        # the pinned Muse Glimmer 1.5 dev build manages its own kernels.
+        if not is_muse and gpu and gpu.is_blackwell_workstation and (is_nvfp4 or is_fp8):
             if flag_supported(help_text, "--attention-backend"):
-                cmd += ["--attention-backend", "flashinfer"]
+                engine_cmd += ["--attention-backend", "flashinfer"]
             if is_nvfp4 and flag_supported(help_text, "--fp4-gemm-backend"):
-                cmd += ["--fp4-gemm-backend", "flashinfer_cutlass"]
+                engine_cmd += ["--fp4-gemm-backend", "flashinfer_cutlass"]
                 notes.append(
                     "Blackwell workstation (sm_120) detected: routing NVFP4 GEMMs via "
                     "flashinfer_cutlass to avoid raw sm_100 kernel mismatches."
                 )
 
         if args.quantization != "auto":
-            cmd += ["--quantization", args.quantization]
+            engine_cmd += ["--quantization", args.quantization]
         elif is_nvfp4 and not is_muse:
             # SGLang auto-detects Muse Glimmer NVFP4 from config; for generic ModelOpt FP4 pass modelopt_fp4.
-            cmd += ["--quantization", "modelopt_fp4"]
+            engine_cmd += ["--quantization", "modelopt_fp4"]
 
         if is_muse:
             r_parser = args.reasoning_parser or pick_supported_parser(
@@ -347,9 +407,9 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
                 help_text, ("muse", "muse_glimmer"), "--tool-call-parser"
             )
             if r_parser and flag_supported(help_text, "--reasoning-parser"):
-                cmd += ["--reasoning-parser", r_parser]
+                engine_cmd += ["--reasoning-parser", r_parser]
             if t_parser and flag_supported(help_text, "--tool-call-parser"):
-                cmd += ["--tool-call-parser", t_parser]
+                engine_cmd += ["--tool-call-parser", t_parser]
         elif detect_is_gemma4(model):
             r_parser = args.reasoning_parser or pick_supported_parser(
                 help_text, ("gemma4", "auto"), "--reasoning-parser"
@@ -358,37 +418,58 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
                 help_text, ("gemma4", "auto"), "--tool-call-parser"
             )
             if r_parser and flag_supported(help_text, "--reasoning-parser"):
-                cmd += ["--reasoning-parser", r_parser]
+                engine_cmd += ["--reasoning-parser", r_parser]
             if t_parser and flag_supported(help_text, "--tool-call-parser"):
-                cmd += ["--tool-call-parser", t_parser]
+                engine_cmd += ["--tool-call-parser", t_parser]
         else:
             if args.reasoning_parser and flag_supported(help_text, "--reasoning-parser"):
-                cmd += ["--reasoning-parser", args.reasoning_parser]
+                engine_cmd += ["--reasoning-parser", args.reasoning_parser]
             if args.tool_call_parser and flag_supported(help_text, "--tool-call-parser"):
-                cmd += ["--tool-call-parser", args.tool_call_parser]
+                engine_cmd += ["--tool-call-parser", args.tool_call_parser]
 
         if args.dflash:
             drafter = args.draft_model or (DEFAULT_DFLASH_DRAFTER if is_muse else None)
             if not drafter:
                 raise SystemExit("--dflash requires --draft-model for non-Muse-Glimmer models.")
-            cmd += [
+            engine_cmd += [
                 "--speculative-algorithm",
                 "DFLASH",
                 "--speculative-draft-model-path",
                 drafter,
                 "--speculative-num-draft-tokens",
-                str(args.num_speculative_tokens),
+                str(num_spec_tokens),
             ]
+            if is_muse and flag_supported(help_text, "--speculative-draft-kv-cache-dtype"):
+                engine_cmd += ["--speculative-draft-kv-cache-dtype", "bf16"]
             if "nvfp4" in drafter.lower() and flag_supported(
                 help_text, "--speculative-draft-model-quantization"
             ):
-                cmd += ["--speculative-draft-model-quantization", "modelopt_fp4"]
+                engine_cmd += ["--speculative-draft-model-quantization", "modelopt_fp4"]
 
         if args.api_key:
-            cmd += ["--api-key", args.api_key]
+            engine_cmd += ["--api-key", args.api_key]
             if flag_supported(help_text, "--admin-api-key"):
                 admin_key = args.admin_api_key or args.api_key
-                cmd += ["--admin-api-key", admin_key]
+                engine_cmd += ["--admin-api-key", admin_key]
+
+        if runtime == "docker":
+            host_cache = str(Path(args.cache_dir).expanduser()) if args.cache_dir else str(
+                Path.home() / ".cache" / "huggingface"
+            )
+            docker_cmd = [
+                "docker", "run", "--rm",
+                "--name", docker_container,
+                "--gpus", "all",
+                "--ipc=host",
+                "--network", "host",
+                "-v", f"{host_cache}:/root/.cache/huggingface",
+            ]
+            if args.hf_token:
+                docker_cmd += ["-e", "HF_TOKEN"]
+            docker_cmd.append(docker_image)
+            cmd = docker_cmd + engine_cmd
+        else:
+            cmd = engine_cmd
 
     elif args.engine == "vllm":
         vllm_bin = shutil.which("vllm")
@@ -465,7 +546,7 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
                 {
                     "method": "dflash",
                     "model": drafter,
-                    "num_speculative_tokens": args.num_speculative_tokens,
+                    "num_speculative_tokens": num_spec_tokens,
                 }
             )
             cmd += ["--speculative-config", spec_cfg]
@@ -485,6 +566,7 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
 
     return DeployPlan(
         target=target,
+        runtime=runtime,
         engine=args.engine,
         model=model,
         served_model_name=served_name,
@@ -495,6 +577,8 @@ def build_plan(args: argparse.Namespace, gpu: Optional[GPUInfo], target: str) ->
         kv_cache_dtype=kv_dtype,
         mem_fraction=mem_fraction,
         chunked_prefill_size=chunked_prefill_size,
+        docker_image=docker_image,
+        docker_container=docker_container,
         env=env,
         command=cmd,
         notes=notes,
@@ -509,6 +593,10 @@ def print_plan(plan: DeployPlan) -> None:
     )
     print("\n" + "=" * 72)
     print(f"Target              : {plan.target}")
+    print(f"Runtime             : {plan.runtime}")
+    if plan.docker_image:
+        print(f"Docker image        : {plan.docker_image}")
+        print(f"Docker container    : {plan.docker_container}")
     print(f"GPU                 : {gpu_desc}")
     print(f"Engine              : {plan.engine}")
     print(f"Model               : {plan.model}")
@@ -542,10 +630,15 @@ def print_plan(plan: DeployPlan) -> None:
     print("=" * 72 + "\n", flush=True)
 
 
-def install_engine(engine: str, *, dry_run: bool) -> None:
+def install_engine(engine: str, *, model: str = "", dry_run: bool) -> None:
     pkgs = ["huggingface_hub", "hf_transfer", "ninja"]
     if engine == "sglang":
-        pkgs.append("sglang")
+        if detect_is_muse_glimmer(model):
+            pkgs.append(
+                f"sglang @ git+https://github.com/sgl-project/sglang.git@{MUSE_GLIMMER_SGLANG_COMMIT}#subdirectory=python"
+            )
+        else:
+            pkgs.append("sglang")
     elif engine == "vllm":
         pkgs.append("vllm")
 
@@ -560,9 +653,9 @@ def install_engine(engine: str, *, dry_run: bool) -> None:
         run_cmd(cmd, check=True)
 
 
-def ensure_engine_installed(engine: str, *, force_install: bool, dry_run: bool) -> None:
+def ensure_engine_installed(engine: str, *, model: str = "", force_install: bool, dry_run: bool) -> None:
     if force_install:
-        install_engine(engine, dry_run=dry_run)
+        install_engine(engine, model=model, dry_run=dry_run)
         return
     if dry_run:
         return
@@ -570,9 +663,22 @@ def ensure_engine_installed(engine: str, *, force_install: bool, dry_run: bool) 
     check = run_cmd([sys.executable, "-c", f"import {mod}"], check=False, capture=True)
     if check.returncode != 0:
         log(f"{mod} not installed; installing automatically...")
-        install_engine(engine, dry_run=False)
+        install_engine(engine, model=model, dry_run=False)
     else:
         log(f"{mod} is already installed.")
+
+
+def ensure_docker_ready() -> None:
+    if not shutil.which("docker"):
+        raise RuntimeError("docker CLI not found. Install Docker with NVIDIA Container Toolkit or pass --runtime native.")
+    check = run_cmd(["docker", "info"], check=False, capture=True)
+    if check.returncode != 0:
+        raise RuntimeError(f"Docker daemon is not accessible:\n{(check.stderr or check.stdout).strip()}")
+
+
+def pull_docker_image(image: str) -> None:
+    log(f"Pulling Docker image {image} (before health timeout starts) ...")
+    run_cmd(["docker", "pull", image], check=True)
 
 
 def maybe_stage_weights(args: argparse.Namespace, env: Dict[str, str]) -> str:
@@ -764,18 +870,22 @@ def deploy_remote_gcp(args: argparse.Namespace) -> int:
     # Forward all serving flags to the remote VM, stripping remote-launcher flags
     forwarded: List[str] = [
         "--target", "gcp",
+        "--runtime", args.runtime,
         "--engine", args.engine,
         "--model", args.model,
         "--host", args.host,
         "--port", str(args.port),
         "--concurrency", str(args.concurrency),
-        "--mem-fraction", str(args.mem_fraction),
         "--chunked-prefill-size", str(args.chunked_prefill_size),
         "--kv-cache-dtype", args.kv_cache_dtype,
         "--quantization", args.quantization,
         "--health-timeout", str(args.health_timeout),
         "--tunnel", args.tunnel,
     ]
+    if args.mem_fraction is not None:
+        forwarded += ["--mem-fraction", str(args.mem_fraction)]
+    if args.docker_image:
+        forwarded += ["--docker-image", args.docker_image]
     if args.work_dir:
         forwarded += ["--work-dir", args.work_dir]
     if args.served_model_name:
@@ -791,7 +901,9 @@ def deploy_remote_gcp(args: argparse.Namespace) -> int:
     if args.download_first:
         forwarded.append("--download-first")
     if args.dflash:
-        forwarded += ["--dflash", "--num-speculative-tokens", str(args.num_speculative_tokens)]
+        forwarded.append("--dflash")
+        if args.num_speculative_tokens is not None:
+            forwarded += ["--num-speculative-tokens", str(args.num_speculative_tokens)]
     if args.draft_model:
         forwarded += ["--draft-model", args.draft_model]
     if args.reasoning_parser:
@@ -842,6 +954,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--model", default=DEFAULT_MODEL, help="Hugging Face repo ID or local model path.")
     p.add_argument("--served-model-name", default=None, help="OpenAI API model name override.")
     p.add_argument("--engine", choices=("sglang", "vllm"), default="sglang", help="Inference backend.")
+    p.add_argument(
+        "--runtime",
+        choices=("auto", "native", "docker"),
+        default="auto",
+        help="Execution runtime (auto: digest-pinned Docker for Muse Glimmer 1.5 outside Colab, native elsewhere).",
+    )
+    p.add_argument(
+        "--docker-image",
+        default=None,
+        help="Docker image override when --runtime docker (defaults to digest-pinned lmsysorg/sglang:dev-muse-glimmer-15).",
+    )
     p.add_argument("--target", choices=("auto", "colab", "gcp", "vm"), default="auto")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -851,11 +974,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--tp-size", type=int, default=None, help="Tensor parallel size override.")
     p.add_argument("--kv-cache-dtype", default="auto", help="auto, fp8, bf16, etc.")
     p.add_argument("--quantization", default="auto", help="auto, modelopt_fp4, modelopt, fp8, etc.")
-    p.add_argument("--mem-fraction", type=float, default=0.88, help="GPU memory fraction for engine.")
+    p.add_argument("--mem-fraction", type=float, default=None, help="GPU memory fraction override (default: 0.85 for Muse Glimmer SGLang, 0.88 otherwise).")
     p.add_argument("--chunked-prefill-size", type=int, default=4096)
     p.add_argument("--dflash", action="store_true", help="Enable DFlash speculative decoding.")
     p.add_argument("--draft-model", default=None, help="Optional DFlash drafter HF repo ID.")
-    p.add_argument("--num-speculative-tokens", type=int, default=6)
+    p.add_argument("--num-speculative-tokens", type=int, default=None, help="DFlash draft tokens override (default: 16 for Muse Glimmer SGLang, 6 otherwise).")
     p.add_argument("--reasoning-parser", default=None)
     p.add_argument("--tool-call-parser", default=None)
     p.add_argument("--extra-args", default="", help="Extra raw args appended to the engine command.")
@@ -1015,7 +1138,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not gpu:
         log("WARNING: No NVIDIA GPU detected via nvidia-smi; continuing anyway.")
 
-    ensure_engine_installed(args.engine, force_install=args.install, dry_run=False)
+    if plan.runtime == "docker":
+        ensure_docker_ready()
+        assert plan.docker_image is not None and plan.docker_container is not None
+        pull_docker_image(plan.docker_image)
+        run_cmd(["docker", "rm", "-f", plan.docker_container], check=False, capture=True)
+    else:
+        ensure_engine_installed(args.engine, model=args.model, force_install=args.install, dry_run=False)
     maybe_stage_weights(args, plan.env)
 
     work_dir = Path(args.work_dir)
@@ -1081,6 +1210,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         public_base = f"{public_origin}/v1"
         endpoint_info = {
             "engine": plan.engine,
+            "runtime": plan.runtime,
+            "docker_image": plan.docker_image,
+            "docker_container": plan.docker_container,
             "model": plan.model,
             "served_model_name": plan.served_model_name,
             "local_base_url": local_base,
@@ -1166,6 +1298,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     finally:
         if not args.background:
+            if plan.runtime == "docker" and plan.docker_container:
+                run_cmd(["docker", "stop", plan.docker_container], check=False, capture=True)
             for p in (tunnel_proc, km_proc, server_proc):
                 if p is not None and p.poll() is None:
                     p.terminate()
