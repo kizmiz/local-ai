@@ -85,6 +85,30 @@ python3 deploy_hf.py \
   --background
 ```
 
+## Connecting via SSH Tunnel (Default Outside Colab — Zero Public Exposure)
+
+`deploy_hf.py` now defaults to **`--host 127.0.0.1`** (and **`--tunnel none`** outside Colab), so **neither SGLang (`127.0.0.1:30001`) nor `key_manager.py` (`127.0.0.1:30000`) is exposed to the internet**, and there are **zero Cloudflare 100s idle socket drops**.
+
+- **Vast.ai / any SSH host:**
+  ```bash
+  ssh -N -L 30000:127.0.0.1:30000 \
+    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
+    -p <SSH_PORT> root@<SSH_HOST>
+  ```
+- **GCP VM (works with no public IP via IAP):**
+  ```bash
+  gcloud compute ssh <VM_NAME> --zone <ZONE> --tunnel-through-iap -- \
+    -N -L 30000:127.0.0.1:30000 \
+    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes
+  ```
+- Everyone points their client / Pi at **`http://127.0.0.1:30000/v1`** (and opens **`http://127.0.0.1:30000/keys`** for the Key Manager UI) using their individual `lai-...` Bearer key.
+- **Sharing safely with teammates (no shell access):** Add their public key to a dedicated SSH user's `authorized_keys` prefixed with:
+  ```text
+  no-pty,no-agent-forwarding,no-X11-forwarding,permitopen="127.0.0.1:30000" ssh-ed25519 AAAA... teammate@laptop
+  ```
+
+*(Pass `--tunnel cloudflared` explicitly if you want a temporary public HTTPS quick tunnel; Colab enables it automatically since Colab has no inbound SSH.)*
+
 ## Common Customizations
 
 - **Any other HF model:** `--model Qwen/Qwen3-32B-FP8`

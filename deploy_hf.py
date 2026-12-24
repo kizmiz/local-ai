@@ -1040,7 +1040,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Docker image override when --runtime docker (defaults to digest-pinned lmsysorg/sglang:dev-muse-glimmer-15).",
     )
     p.add_argument("--target", choices=("auto", "colab", "vast", "gcp", "vm"), default="auto")
-    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--host", default="127.0.0.1", help="Bind address (defaults to 127.0.0.1 for SSH-tunnel-only access).")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--concurrency", type=int, default=20, help="Target concurrent agents/users.")
     p.add_argument("--max-running-requests", type=int, default=None, help="Engine max running seqs.")
@@ -1294,8 +1294,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 public_port, tunnel_log, dry_run=False, background=args.background
             )
 
-        public_origin = tunnel_url if tunnel_url else f"http://<VM_IP>:{public_port}"
+        public_origin = tunnel_url if tunnel_url else (
+            f"http://127.0.0.1:{public_port}" if public_host in ("127.0.0.1", "localhost") else f"http://<VM_IP>:{public_port}"
+        )
         public_base = f"{public_origin}/v1"
+        ssh_tunnel_hint: Optional[str] = None
+        if not tunnel_proc:
+            if target == "vast":
+                ssh_tunnel_hint = (
+                    f"ssh -N -L {public_port}:127.0.0.1:{public_port} "
+                    "-o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes "
+                    "-p <SSH_PORT> root@<SSH_HOST>"
+                )
+            elif target == "gcp":
+                ssh_tunnel_hint = (
+                    f"gcloud compute ssh <VM_NAME> --zone <ZONE> --tunnel-through-iap -- "
+                    f"-N -L {public_port}:127.0.0.1:{public_port} "
+                    "-o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes"
+                )
+            elif target == "vm":
+                ssh_tunnel_hint = (
+                    f"ssh -N -L {public_port}:127.0.0.1:{public_port} "
+                    "-o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes "
+                    "<USER>@<HOST>"
+                )
         endpoint_info = {
             "engine": plan.engine,
             "runtime": plan.runtime,
@@ -1304,7 +1326,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "model": plan.model,
             "served_model_name": plan.served_model_name,
             "local_base_url": local_base,
-            "public_base_url": public_base,
+            "public_base_url": f"{tunnel_url}/v1" if tunnel_url else None,
+            "ssh_tunnel_cmd": ssh_tunnel_hint,
             "api_key": None if args.key_manager else args.api_key,
             "key_manager": args.key_manager,
             "key_manager_ui_url": f"{public_origin}/keys" if args.key_manager else None,
@@ -1326,7 +1349,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("\n" + "=" * 72)
         print("ENDPOINT READY")
         print(f"  Local base URL   : {local_base}")
-        print(f"  Public base URL  : {public_base}")
+        if tunnel_url:
+            print(f"  Public base URL  : {public_base}")
+        if ssh_tunnel_hint:
+            print(f"  SSH tunnel cmd   : {ssh_tunnel_hint}")
         print(f"  Model name       : {plan.served_model_name}")
         print(f"  Server PID       : {server_proc.pid} (log: {server_log})")
         if km_proc:
@@ -1341,9 +1367,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         if tunnel_proc:
             print(f"  Tunnel PID       : {tunnel_proc.pid} (log: {tunnel_log})")
-        if target == "gcp" and not tunnel_proc:
+        if not tunnel_proc and public_host not in ("127.0.0.1", "localhost"):
             print(
-                f"  GCP firewall hint: ensure tcp:{public_port} is open (or use --tunnel cloudflared / SSH tunnel)."
+                f"  Firewall note    : Keep tcp:{public_port} behind TLS/VPC/Tailscale, or bind --host 127.0.0.1 for SSH-only."
             )
         if not args.key_manager:
             if args.api_key:

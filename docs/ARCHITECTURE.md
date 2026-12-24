@@ -192,7 +192,7 @@ During the live test ride on Colab (`NVIDIA L4`, 22.5 GiB, `sm_89`, Python 3.13.
 ## 7. Security Model & Known Limitations
 
 ### Protections Built In
-- **Network isolation:** Inference engine listens on `127.0.0.1:30001` with separate internal `--api-key` and `--admin-api-key` (SGLang).
+- **Network isolation (SSH-tunnel-first by default):** `deploy_hf.py` defaults `--host` to `127.0.0.1` and `--tunnel` to `none` outside Colab, so both `key_manager.py` (`127.0.0.1:30000`) and SGLang/vLLM (`127.0.0.1:30001`) stay invisible to the internet with **zero Cloudflare 100s idle drops**. Teammates connect via SSH port-forward (`ServerAliveInterval=30`) or GCP IAP tunnel, optionally restricted via `no-pty,permitopen="127.0.0.1:30000"` in `authorized_keys`.
 - **Hashed keys & constant-time checks:** `lai-<token_urlsafe(32)>` keys stored as SHA-256 hashes in SQLite (`chmod 600`), verified with `hmac.compare_digest`, revocable immediately.
 - **Admin UI safety:** `/keys` always requires the admin token (never trusts `127.0.0.1` peer IP behind `cloudflared`), escapes all dynamic strings with DOM `textContent`, sets `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`.
 - **Abuse hardening:**
@@ -240,7 +240,8 @@ Pi `1.11.0` reads custom OpenAI-compatible providers from **`~/.pi/agent/models.
 | `--ui-admin-token` | auto-generated | Admin token for `/keys` UI |
 | `--api-key` | auto-generated on Colab/GCP | Bearer API key (single-key mode) or internal upstream key (`--key-manager` mode) |
 | `--no-auth` | off | Disable auth (private networks only) |
-| `--tunnel` | `auto` (`cloudflared` on Colab) | `auto`, `none`, or `cloudflared` |
+| `--host` | `127.0.0.1` | Bind address (`127.0.0.1` by default for SSH-tunnel-only access) |
+| `--tunnel` | `auto` (`cloudflared` on Colab, `none` elsewhere) | `auto`, `none`, or `cloudflared` |
 | `--work-dir` | auto (see Section 5) | State/logs directory |
 | `--stage-from-drive` | none | Copy cached HF weights from Drive to local disk |
 | `--smoke-test` | off | Test `401` unauth rejection + `200` completion |
