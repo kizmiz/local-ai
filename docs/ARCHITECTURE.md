@@ -161,6 +161,7 @@ flowchart TD
 | Environment | Default `work_dir` |
 | :--- | :--- |
 | **Colab** (`--target colab` or auto-detected) | `/tmp/local-ai-deploy` |
+| **Vast.ai** (`--target vast` or auto-detected) | `/workspace/local-ai` (if `/workspace` writable, else fallback below) |
 | **GCP / VM** (root or writable `/var/lib`) | `/var/lib/local-ai` |
 | **GCP / VM** (non-root user) | `~/.local/share/local-ai` |
 | **Explicit `--work-dir`** | Always respected and forwarded on `--gcp-instance` |

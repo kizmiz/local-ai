@@ -131,6 +131,12 @@ def detect_target(requested: str) -> str:
         return requested
     if "COLAB_RELEASE_TAG" in os.environ or Path("/content").exists():
         return "colab"
+    if (
+        "VAST_CONTAINERLABEL" in os.environ
+        or "VAST_TCP_PORT_22" in os.environ
+        or Path("/etc/vast_api_key").exists()
+    ):
+        return "vast"
     # GCP metadata hostname check via DMI product name (fast, offline)
     dmi = Path("/sys/class/dmi/id/product_name")
     if dmi.exists():
@@ -266,8 +272,9 @@ def auto_context_length(model_id: str, gpu: Optional[GPUInfo], concurrency: int)
 def resolve_runtime(requested: str, target: str, engine: str, is_muse: bool) -> str:
     if requested != "auto":
         return requested
-    # Muse Glimmer 1.5 on non-Colab VMs uses the digest-pinned dev Docker image.
-    if target != "colab" and engine == "sglang" and is_muse:
+    # Inside Colab or Vast.ai containers, run natively (avoid Docker-in-Docker);
+    # on bare GCP/VM hosts, use the digest-pinned dev Docker image for Muse Glimmer 1.5.
+    if target not in ("colab", "vast") and engine == "sglang" and is_muse:
         return "docker"
     return "native"
 
@@ -852,24 +859,9 @@ def run_smoke_test(base_url: str, model_name: str, api_key: Optional[str]) -> No
     )
 
 
-def deploy_remote_gcp(args: argparse.Namespace) -> int:
-    if not args.dry_run and not shutil.which("gcloud"):
-        raise SystemExit("gcloud CLI not found. Install Google Cloud SDK or run deploy_hf.py on the VM.")
-
-    remote_script = "/tmp/deploy_hf.py"
-    remote_km_script = "/tmp/key_manager.py"
-    base_gcloud = ["--zone", args.gcp_zone]
-    if args.gcp_project:
-        base_gcloud += ["--project", args.gcp_project]
-
-    scp_sources = [str(Path(__file__).resolve())]
-    km_local = Path(__file__).resolve().parent / "key_manager.py"
-    if args.key_manager and km_local.exists():
-        scp_sources.append(str(km_local))
-    scp_cmd = ["gcloud", "compute", "scp"] + scp_sources + [f"{args.gcp_instance}:/tmp/"] + base_gcloud
-    # Forward all serving flags to the remote VM, stripping remote-launcher flags
+def _build_forwarded_args(args: argparse.Namespace, remote_target: str) -> List[str]:
     forwarded: List[str] = [
-        "--target", "gcp",
+        "--target", remote_target,
         "--runtime", args.runtime,
         "--engine", args.engine,
         "--model", args.model,
@@ -932,9 +924,87 @@ def deploy_remote_gcp(args: argparse.Namespace) -> int:
         forwarded.append("--background")
     if args.dry_run:
         forwarded.append("--dry-run")
+    return forwarded
 
+
+def _remote_scp_sources(args: argparse.Namespace) -> List[str]:
+    sources = [str(Path(__file__).resolve())]
+    km_local = Path(__file__).resolve().parent / "key_manager.py"
+    if args.key_manager and km_local.exists():
+        sources.append(str(km_local))
+    return sources
+
+
+def deploy_remote_gcp(args: argparse.Namespace) -> int:
+    if not args.dry_run and not shutil.which("gcloud"):
+        raise SystemExit("gcloud CLI not found. Install Google Cloud SDK or run deploy_hf.py on the VM.")
+
+    remote_script = "/tmp/deploy_hf.py"
+    base_gcloud = ["--zone", args.gcp_zone]
+    if args.gcp_project:
+        base_gcloud += ["--project", args.gcp_project]
+
+    scp_cmd = ["gcloud", "compute", "scp"] + _remote_scp_sources(args) + [f"{args.gcp_instance}:/tmp/"] + base_gcloud
+    forwarded = _build_forwarded_args(args, "gcp")
     remote_cmd_str = "python3 " + shlex.quote(remote_script) + " " + " ".join(shlex.quote(x) for x in forwarded)
     ssh_cmd = ["gcloud", "compute", "ssh", args.gcp_instance, "--command", remote_cmd_str] + base_gcloud
+
+    log("Remote SCP command:\n  " + " ".join(shlex.quote(x) for x in scp_cmd))
+    log("Remote SSH command:\n  " + " ".join(shlex.quote(x) for x in ssh_cmd))
+    if args.dry_run:
+        return 0
+
+    run_cmd(scp_cmd, check=True)
+    run_cmd(ssh_cmd, check=True)
+    return 0
+
+
+def _resolve_vast_ssh(instance_id: str) -> Tuple[str, str, int]:
+    """Resolve Vast.ai instance ID to (user, host, port) via `vastai ssh-url`."""
+    if not shutil.which("vastai"):
+        raise SystemExit(
+            "vastai CLI not found. Install `vastai` or pass --ssh-host root@<HOST> --ssh-port <PORT> directly."
+        )
+    res = run_cmd(["vastai", "ssh-url", str(instance_id)], check=True, capture=True)
+    url = res.stdout.strip()
+    m = re.match(r"ssh://(?:([^@]+)@)?([^:]+):(\d+)", url)
+    if not m:
+        raise SystemExit(f"Could not parse Vast.ai ssh-url output: {url!r}")
+    return (m.group(1) or "root"), m.group(2), int(m.group(3))
+
+
+def deploy_remote_ssh(args: argparse.Namespace) -> int:
+    if args.vast_instance:
+        if args.dry_run and not shutil.which("vastai"):
+            user, host, port = args.ssh_user, f"<vast-{args.vast_instance}-host>", args.ssh_port
+        else:
+            user, host, port = _resolve_vast_ssh(args.vast_instance)
+        remote_target = "vast"
+    else:
+        raw_host = args.ssh_host.strip()
+        if "@" in raw_host:
+            user, host = raw_host.split("@", 1)
+        else:
+            user, host = args.ssh_user, raw_host
+        port = args.ssh_port
+        remote_target = "vast" if args.target == "vast" else ("gcp" if args.target == "gcp" else "vm")
+
+    if not args.dry_run and (not shutil.which("ssh") or not shutil.which("scp")):
+        raise SystemExit("ssh and scp are required for remote SSH deployment.")
+
+    ssh_opts: List[str] = ["-o", "StrictHostKeyChecking=accept-new"]
+    scp_opts: List[str] = ["-o", "StrictHostKeyChecking=accept-new"]
+    if args.ssh_key:
+        key_path = str(Path(args.ssh_key).expanduser())
+        ssh_opts += ["-i", key_path]
+        scp_opts += ["-i", key_path]
+
+    remote_script = "/tmp/deploy_hf.py"
+    dest = f"{user}@{host}"
+    scp_cmd = ["scp", "-P", str(port)] + scp_opts + _remote_scp_sources(args) + [f"{dest}:/tmp/"]
+    forwarded = _build_forwarded_args(args, remote_target)
+    remote_cmd_str = "python3 " + shlex.quote(remote_script) + " " + " ".join(shlex.quote(x) for x in forwarded)
+    ssh_cmd = ["ssh", "-p", str(port)] + ssh_opts + [dest, remote_cmd_str]
 
     log("Remote SCP command:\n  " + " ".join(shlex.quote(x) for x in scp_cmd))
     log("Remote SSH command:\n  " + " ".join(shlex.quote(x) for x in ssh_cmd))
@@ -965,7 +1035,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help="Docker image override when --runtime docker (defaults to digest-pinned lmsysorg/sglang:dev-muse-glimmer-15).",
     )
-    p.add_argument("--target", choices=("auto", "colab", "gcp", "vm"), default="auto")
+    p.add_argument("--target", choices=("auto", "colab", "vast", "gcp", "vm"), default="auto")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--concurrency", type=int, default=20, help="Target concurrent agents/users.")
@@ -1034,6 +1104,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     gcp.add_argument("--gcp-zone", default="us-central1-a", help="GCE VM zone.")
     gcp.add_argument("--gcp-project", default=None, help="GCP project ID (optional).")
 
+    # Remote Vast.ai / SSH launcher options
+    ssh = p.add_argument_group("Remote Vast.ai / SSH launch (optional)")
+    ssh.add_argument("--vast-instance", default=None, help="Vast.ai instance ID (resolved via `vastai ssh-url`).")
+    ssh.add_argument("--ssh-host", default=None, help="Remote SSH host or user@host (e.g. root@ssh4.vast.ai).")
+    ssh.add_argument("--ssh-port", type=int, default=22, help="Remote SSH port.")
+    ssh.add_argument("--ssh-user", default="root", help="Remote SSH user (ignored if user@host is passed).")
+    ssh.add_argument("--ssh-key", default=None, help="Optional SSH private key path (-i).")
+
     # Hardware simulation overrides (useful for dry-run planning)
     sim = p.add_argument_group("Hardware override (for --dry-run planning)")
     sim.add_argument("--gpu-name", default=None)
@@ -1046,6 +1124,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def default_work_dir(target: str) -> str:
     if target == "colab":
         return "/tmp/local-ai-deploy"
+    if target == "vast":
+        ws = Path("/workspace")
+        if ws.exists() and os.access(ws, os.W_OK):
+            return str(ws / "local-ai")
     preferred = Path("/var/lib/local-ai")
     if (preferred.exists() and os.access(preferred, os.W_OK)) or (
         not preferred.exists() and os.access(preferred.parent, os.W_OK)
@@ -1059,6 +1141,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.gcp_instance:
         return deploy_remote_gcp(args)
+    if args.vast_instance or args.ssh_host:
+        return deploy_remote_ssh(args)
 
     target = detect_target(args.target)
     if not args.work_dir:

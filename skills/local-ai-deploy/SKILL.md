@@ -27,6 +27,10 @@ Use this skill when deploying, securing, benchmarking, or connecting coding agen
    # On GPU host / Colab
    python3 deploy_hf.py --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 --engine sglang --concurrency 20 --key-manager --smoke-test --background
 
+   # Remotely on a Vast.ai instance (or any SSH GPU host)
+   python3 deploy_hf.py --ssh-host root@<host> --ssh-port <port> --key-manager --smoke-test --background
+   python3 deploy_hf.py --vast-instance <id> --key-manager --smoke-test --background
+
    # Remotely on an existing GCP VM
    python3 deploy_hf.py --gcp-instance <vm-name> --gcp-zone <zone> --key-manager --smoke-test --background
    ```

@@ -50,6 +50,28 @@ python3 deploy_hf.py \
 
 To expose safely without opening a firewall port, add `--tunnel cloudflared` (or keep port `30000` private and use SSH forwarding / Tailscale).
 
+## Quickstart: Vast.ai / Any SSH GPU Host
+
+```bash
+# Directly using the SSH host & port from Vast.ai
+python3 deploy_hf.py \
+  --ssh-host root@ssh4.vast.ai \
+  --ssh-port 12345 \
+  --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --key-manager \
+  --smoke-test \
+  --background
+
+# Or using a Vast.ai instance ID (requires `vastai` CLI)
+python3 deploy_hf.py \
+  --vast-instance 155323 \
+  --key-manager \
+  --smoke-test \
+  --background
+```
+
+Vast.ai containers run **natively** by default (`--runtime auto` → `native`, avoiding Docker-in-Docker) and store persistent state in `/workspace/local-ai` when `/workspace` is writable.
+
 ## Quickstart: Push Remotely to an Existing GCP VM
 
 ```bash
