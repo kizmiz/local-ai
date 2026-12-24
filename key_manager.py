@@ -773,13 +773,21 @@ def make_handler(
                     self.wfile.flush()
                 if require_auth:
                     self._audit(path=path, status=resp.status, start_t=start_t, key_info=key_info)
+            except (BrokenPipeError, ConnectionResetError):
+                if require_auth:
+                    self._audit(
+                        path=path, status=499, start_t=start_t, key_info=key_info, note="client_disconnected"
+                    )
             except Exception as exc:
                 if require_auth:
                     self._audit(path=path, status=502, start_t=start_t, key_info=key_info, note="upstream_error")
-                self._send_json(
-                    502,
-                    {"error": {"message": f"Upstream inference error: {exc}", "type": "api_error"}},
-                )
+                try:
+                    self._send_json(
+                        502,
+                        {"error": {"message": f"Upstream inference error: {exc}", "type": "api_error"}},
+                    )
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             finally:
                 conn.close()
 

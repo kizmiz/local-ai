@@ -220,7 +220,11 @@ def probe_help_text(cmd_prefix: Sequence[str], *, dry_run: bool) -> str:
         return ""
     try:
         res = run_cmd(list(cmd_prefix) + ["--help"], check=False, capture=True)
-        return (res.stdout or "") + "\n" + (res.stderr or "")
+        text = (res.stdout or "") + "\n" + (res.stderr or "")
+        # Ignore truncated/errored --help output (e.g. upstream argparse formatting bugs)
+        if res.returncode != 0 or "--model" not in text:
+            return ""
+        return text
     except Exception:
         return ""
 

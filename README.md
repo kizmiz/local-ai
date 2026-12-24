@@ -7,6 +7,7 @@ Deploy **Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`)** or any Hu
 ## Files
 
 - [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Complete architecture documentation with Mermaid diagrams, design decisions, live Colab L4 test findings, security model/limitations, and CLI reference.
+- [docs/BENCHMARK_128K.md](./docs/BENCHMARK_128K.md) — Live 1–20 concurrent user × ~115K context benchmark report + chart for Muse Glimmer 1.5 NVFP4 on RTX PRO 6000 Blackwell (Vast.ai).
 - [mcp_server.py](./mcp_server.py) — Stdlib-only stdio MCP server exposing deployment, status, key management, benchmark, and Pi setup tools to any MCP-compatible agent.
 - [skills/local-ai-deploy/SKILL.md](./skills/local-ai-deploy/SKILL.md) — Standard Agent Skill (`SKILL.md`) for Pi, Claude Code, Antigravity, Codex, Gemini CLI, and compatible agents.
 - [package.json](./package.json) / [.claude-plugin/plugin.json](./.claude-plugin/plugin.json) / [.mcp.json](./.mcp.json) — One-command plugin manifests across agent hosts.
