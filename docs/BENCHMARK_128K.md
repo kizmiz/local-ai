@@ -30,6 +30,23 @@ Every request traversed `key_manager.py` (`127.0.0.1:30000/v1`, SHA-256 Bearer a
 | 16 | 16/16 | 126.61 | 121.45 s | 44.2 | 707.5 | 18.9 |
 | 20 | 20/20 | 157.14 | 151.78 s | 41.9 | 838.0 | 18.6 |
 
+## 256K Window Comparison (`~223K` cached prefix + `~1K` new tokens/user, 1–16 users)
+
+![Muse Glimmer 1.5 128K vs 256K](./assets/muse_glimmer_128k_vs_256k.png)
+
+With `--context-length 262144 --mem-fraction-static 0.90 --max-running-requests 22`: **`max_total_num_tokens = 1,641,489` BF16 tokens** (`88,816 / 97,887 MiB` VRAM, `8.37 GB` headroom).
+
+| Users | OK | Wall (s) | TTFT p50 | Decode TPS / User | Combined Decode TPS | E2E Agg TPS |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | 1/1 | 2.88 | 1.06 s | 70.0 | 70.0 | 41.7 |
+| 2 | 2/2 | 5.40 | 1.42 s | 66.5 | 132.9 | 69.7 |
+| 4 | 4/4 | 6.40 | 2.29 s | 64.1 | 256.6 | 96.3 |
+| 8 | 8/8 | 8.61 | 3.80 s | 53.8 | 430.2 | 206.2 |
+| 12 | 12/12 | 10.58 | 5.29 s | 47.4 | 568.7 | 213.9 |
+| 16 | 16/16 | 12.91 | 6.80 s | 41.7 | 666.6 | 247.6 |
+
+*(Cold `223,138`-token warmup once: `73.44s`; subsequent cache hits: `0.53–0.57s`.)*
+
 ## Key Findings
 - **100% success rate (`0` errors)** across all 126 benchmark requests.
 - **Single-user short-prompt peak** observed in SGLang logs: **`155.3 tok/s`**.
