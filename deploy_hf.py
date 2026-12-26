@@ -138,12 +138,30 @@ def detect_target(requested: str) -> str:
         or Path("/etc/vast_api_key").exists()
     ):
         return "vast"
-    # GCP metadata hostname check via DMI product name (fast, offline)
+    # Cloud metadata checks via DMI / hypervisor files (fast, offline)
     dmi = Path("/sys/class/dmi/id/product_name")
     if dmi.exists():
         try:
             if "Google Compute Engine" in dmi.read_text(encoding="utf-8", errors="ignore"):
                 return "gcp"
+        except OSError:
+            pass
+    for aws_path, needle in (
+        (Path("/sys/class/dmi/id/sys_vendor"), "amazon ec2"),
+        (Path("/sys/class/dmi/id/bios_version"), "amazon"),
+        (Path("/sys/class/dmi/id/product_version"), "amazon"),
+    ):
+        if aws_path.exists():
+            try:
+                if needle in aws_path.read_text(encoding="utf-8", errors="ignore").lower():
+                    return "aws"
+            except OSError:
+                pass
+    hv_uuid = Path("/sys/hypervisor/uuid")
+    if hv_uuid.exists():
+        try:
+            if hv_uuid.read_text(encoding="utf-8", errors="ignore").strip().lower().startswith("ec2"):
+                return "aws"
         except OSError:
             pass
     return "vm"
@@ -1002,21 +1020,61 @@ def _resolve_vast_ssh(instance_id: str) -> Tuple[str, str, int]:
     return (m.group(1) or "root"), m.group(2), int(m.group(3))
 
 
+def _resolve_aws_ssh(instance_id: str, region: Optional[str], profile: Optional[str]) -> str:
+    """Resolve an AWS EC2 instance ID to a public DNS name, public IP, or private IP."""
+    if not shutil.which("aws"):
+        raise SystemExit(
+            "aws CLI not found. Install AWS CLI v2 or pass --ssh-host ubuntu@<HOST> directly."
+        )
+    cmd = [
+        "aws", "ec2", "describe-instances",
+        "--instance-ids", instance_id,
+        "--query", "Reservations[0].Instances[0].[PublicDnsName,PublicIpAddress,PrivateIpAddress]",
+        "--output", "json",
+    ]
+    if region:
+        cmd += ["--region", region]
+    if profile:
+        cmd += ["--profile", profile]
+    res = run_cmd(cmd, check=True, capture=True)
+    values = json.loads(res.stdout.strip() or "[]")
+    for candidate in values:
+        if candidate:
+            return str(candidate)
+    raise SystemExit(f"Could not resolve hostname/IP for AWS EC2 instance {instance_id!r}.")
+
+
 def deploy_remote_ssh(args: argparse.Namespace) -> int:
     if args.vast_instance:
         if args.dry_run and not shutil.which("vastai"):
-            user, host, port = args.ssh_user, f"<vast-{args.vast_instance}-host>", args.ssh_port
+            user, host, port = args.ssh_user or "root", f"<vast-{args.vast_instance}-host>", args.ssh_port
         else:
             user, host, port = _resolve_vast_ssh(args.vast_instance)
+            if args.ssh_user:
+                user = args.ssh_user
         remote_target = "vast"
+    elif args.aws_instance:
+        if args.dry_run and not shutil.which("aws"):
+            host = f"<aws-{args.aws_instance}-host>"
+        elif args.dry_run:
+            try:
+                host = _resolve_aws_ssh(args.aws_instance, args.aws_region, args.aws_profile)
+            except (SystemExit, subprocess.CalledProcessError, json.JSONDecodeError):
+                host = f"<aws-{args.aws_instance}-host>"
+        else:
+            host = _resolve_aws_ssh(args.aws_instance, args.aws_region, args.aws_profile)
+        user = args.ssh_user or "ubuntu"
+        port = args.ssh_port
+        remote_target = "aws"
     else:
         raw_host = args.ssh_host.strip()
         if "@" in raw_host:
             user, host = raw_host.split("@", 1)
         else:
-            user, host = args.ssh_user, raw_host
+            default_user = "ubuntu" if args.target == "aws" else "root"
+            user, host = args.ssh_user or default_user, raw_host
         port = args.ssh_port
-        remote_target = "vast" if args.target == "vast" else ("gcp" if args.target == "gcp" else "vm")
+        remote_target = args.target if args.target in ("vast", "gcp", "aws") else "vm"
 
     if not args.dry_run and (not shutil.which("ssh") or not shutil.which("scp")):
         raise SystemExit("ssh and scp are required for remote SSH deployment.")
@@ -1064,7 +1122,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help="Docker image override when --runtime docker (defaults to digest-pinned lmsysorg/sglang:dev-muse-glimmer-15).",
     )
-    p.add_argument("--target", choices=("auto", "colab", "vast", "gcp", "vm"), default="auto")
+    p.add_argument("--target", choices=("auto", "colab", "vast", "gcp", "aws", "vm"), default="auto")
     p.add_argument("--host", default="127.0.0.1", help="Bind address (defaults to 127.0.0.1 for SSH-tunnel-only access).")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--concurrency", type=int, default=20, help="Target concurrent agents/users.")
@@ -1150,12 +1208,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     gcp.add_argument("--gcp-zone", default="us-central1-a", help="GCE VM zone.")
     gcp.add_argument("--gcp-project", default=None, help="GCP project ID (optional).")
 
+    # Remote AWS EC2 launcher options
+    aws = p.add_argument_group("Remote AWS EC2 launch (optional)")
+    aws.add_argument("--aws-instance", default=None, help="Existing EC2 instance ID (resolved via `aws ec2 describe-instances`).")
+    aws.add_argument("--aws-region", default=None, help="AWS region (optional; defaults to AWS CLI config).")
+    aws.add_argument("--aws-profile", default=None, help="AWS CLI profile name (optional).")
+
     # Remote Vast.ai / SSH launcher options
     ssh = p.add_argument_group("Remote Vast.ai / SSH launch (optional)")
     ssh.add_argument("--vast-instance", default=None, help="Vast.ai instance ID (resolved via `vastai ssh-url`).")
     ssh.add_argument("--ssh-host", default=None, help="Remote SSH host or user@host (e.g. root@ssh4.vast.ai).")
     ssh.add_argument("--ssh-port", type=int, default=22, help="Remote SSH port.")
-    ssh.add_argument("--ssh-user", default="root", help="Remote SSH user (ignored if user@host is passed).")
+    ssh.add_argument("--ssh-user", default=None, help="Remote SSH user (defaults to ubuntu on AWS, root elsewhere; ignored if user@host is passed).")
     ssh.add_argument("--ssh-key", default=None, help="Optional SSH private key path (-i).")
 
     # Hardware simulation overrides (useful for dry-run planning)
@@ -1195,7 +1259,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.gcp_instance:
         return deploy_remote_gcp(args)
-    if args.vast_instance or args.ssh_host:
+    if args.vast_instance or args.aws_instance or args.ssh_host:
         return deploy_remote_ssh(args)
 
     target = detect_target(args.target)
@@ -1219,7 +1283,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not ui_admin_token:
             ui_admin_token = secrets.token_urlsafe(24)
             generated_admin_token = True
-    elif not args.api_key and not args.no_auth and (use_tunnel or target == "gcp"):
+    elif not args.api_key and not args.no_auth and (use_tunnel or target in ("gcp", "aws")):
         args.api_key = secrets.token_urlsafe(32)
         generated_key = True
 
@@ -1358,6 +1422,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         public_base = f"{public_origin}/v1"
         ssh_tunnel_hint: Optional[str] = None
+        ssm_tunnel_hint: Optional[str] = None
         if not tunnel_proc:
             if target == "vast":
                 ssh_tunnel_hint = (
@@ -1370,6 +1435,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"gcloud compute ssh <VM_NAME> --zone <ZONE> --tunnel-through-iap -- "
                     f"-N -L {public_port}:127.0.0.1:{public_port} "
                     "-o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes"
+                )
+            elif target == "aws":
+                ssh_tunnel_hint = (
+                    f"ssh -N -L {public_port}:127.0.0.1:{public_port} "
+                    "-o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes "
+                    "ubuntu@<EC2_HOST>"
+                )
+                ssm_tunnel_hint = (
+                    f"aws ssm start-session --target <INSTANCE_ID> --document-name AWS-StartPortForwardingSession "
+                    f"--parameters '{{\"portNumber\":[\"{public_port}\"],\"localPortNumber\":[\"{public_port}\"]}}'"
                 )
             elif target == "vm":
                 ssh_tunnel_hint = (
@@ -1387,6 +1462,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "local_base_url": local_base,
             "public_base_url": f"{tunnel_url}/v1" if tunnel_url else None,
             "ssh_tunnel_cmd": ssh_tunnel_hint,
+            "ssm_tunnel_cmd": ssm_tunnel_hint,
             "api_key": None if args.key_manager else args.api_key,
             "key_manager": args.key_manager,
             "key_manager_ui_url": f"{public_origin}/keys" if args.key_manager else None,
@@ -1414,6 +1490,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"  Public base URL  : {public_base}")
         if ssh_tunnel_hint:
             print(f"  SSH tunnel cmd   : {ssh_tunnel_hint}")
+        if ssm_tunnel_hint:
+            print(f"  AWS SSM tunnel   : {ssm_tunnel_hint}")
         print(f"  Model name       : {plan.served_model_name}")
         print(f"  Server PID       : {server_proc.pid} (log: {server_log})")
         if km_proc:

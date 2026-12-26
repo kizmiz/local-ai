@@ -248,6 +248,7 @@ Pi `1.11.0` reads custom OpenAI-compatible providers from **`~/.pi/agent/models.
 | `--stage-from-drive` | none | Copy cached HF weights from Drive to local disk |
 | `--smoke-test` | off | Test `401` unauth rejection + `200` completion |
 | `--gcp-instance` / `--gcp-zone` | none | SCP + launch remotely on an existing GCE VM |
+| `--aws-instance` / `--aws-region` / `--aws-profile` | none | Resolve EC2 host via AWS CLI and SCP + launch remotely |
 | `--dry-run` | off | Print exact plan/commands without executing |
 
 ### `key_manager.py`
@@ -266,4 +267,5 @@ python3 key_manager.py --db /var/lib/local-ai/keys.db revoke agent-01
 - **Default (`--idle-shutdown-minutes N` alone):** Stops **only** the `key_manager.py` gateway and inference engine (`SIGTERM` to native PID, or `docker stop <container>`). The cloud VM / Vast.ai instance **keeps billing** until stopped or destroyed.
 - **Activity tracking:** Tracks active `/v1/*` requests (and authenticated `/api/keys` admin calls). `/health` probes are ignored, and the timer stays at `0` while any request or stream is in flight.
 - **GCP VMs:** Pass `--idle-shutdown-cmd "sudo poweroff"` to transition the GCE VM to `TERMINATED` (stops GPU/CPU billing; disk storage still bills), or use `gcloud compute instances stop <vm> --zone <zone>` with a scoped service account.
+- **AWS EC2:** Pass `--idle-shutdown-cmd "sudo poweroff"` when `InstanceInitiatedShutdownBehavior=stop` (stops instance billing; EBS still bills), or use `aws ec2 stop-instances --instance-ids <id> --region <region>` with a scoped IAM instance role (no static AWS keys stored on disk).
 - **Vast.ai:** `poweroff` does **not** stop Vast.ai billing — you must call Vast.ai's stop/destroy CLI (`--idle-shutdown-cmd "vastai stop instance <ID>"` or `destroy`), which requires placing your `VASTAI_API_KEY` on a third-party rented host. For stricter security, keep `VASTAI_API_KEY` off the host and stop/destroy from your own machine or CI job once `audit.jsonl` records `idle_shutdown:<N>m` (or `/health` stops responding).

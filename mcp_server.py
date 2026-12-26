@@ -64,7 +64,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "engine": {"type": "string", "enum": ["sglang", "vllm"], "default": "sglang"},
                 "runtime": {"type": "string", "enum": ["auto", "native", "docker"], "default": "auto"},
                 "docker_image": {"type": "string", "description": "Optional Docker image override when runtime=docker."},
-                "target": {"type": "string", "enum": ["auto", "colab", "vast", "gcp", "vm"], "default": "auto"},
+                "target": {"type": "string", "enum": ["auto", "colab", "vast", "gcp", "aws", "vm"], "default": "auto"},
                 "concurrency": {"type": "integer", "default": 20},
                 "context_length": {"type": "integer", "description": "Optional override (defaults to >=131072 on 80GB+ GPUs)."},
                 "key_manager": {"type": "boolean", "default": True},
@@ -76,6 +76,9 @@ TOOLS: List[Dict[str, Any]] = [
                 "gpu_cc": {"type": "string", "description": "Compute capability, e.g. 12.0 or 8.9"},
                 "gcp_instance": {"type": "string"},
                 "gcp_zone": {"type": "string"},
+                "aws_instance": {"type": "string", "description": "AWS EC2 instance ID (resolved via aws ec2 describe-instances)."},
+                "aws_region": {"type": "string"},
+                "aws_profile": {"type": "string"},
                 "vast_instance": {"type": "string", "description": "Vast.ai instance ID (resolved via vastai ssh-url)."},
                 "ssh_host": {"type": "string", "description": "SSH host or user@host (e.g. root@ssh4.vast.ai)."},
                 "ssh_port": {"type": "integer", "default": 22},
@@ -108,6 +111,9 @@ TOOLS: List[Dict[str, Any]] = [
                 "gcp_instance": {"type": "string"},
                 "gcp_zone": {"type": "string", "default": "us-central1-a"},
                 "gcp_project": {"type": "string"},
+                "aws_instance": {"type": "string"},
+                "aws_region": {"type": "string"},
+                "aws_profile": {"type": "string"},
                 "vast_instance": {"type": "string"},
                 "ssh_host": {"type": "string"},
                 "ssh_port": {"type": "integer", "default": 22},
@@ -251,6 +257,12 @@ def _call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             cmd += ["--gcp-instance", args["gcp_instance"]]
         if args.get("gcp_zone"):
             cmd += ["--gcp-zone", args["gcp_zone"]]
+        if args.get("aws_instance"):
+            cmd += ["--aws-instance", str(args["aws_instance"])]
+        if args.get("aws_region"):
+            cmd += ["--aws-region", args["aws_region"]]
+        if args.get("aws_profile"):
+            cmd += ["--aws-profile", args["aws_profile"]]
         if args.get("vast_instance"):
             cmd += ["--vast-instance", str(args["vast_instance"])]
         if args.get("ssh_host"):
@@ -297,6 +309,12 @@ def _call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             cmd += ["--gcp-instance", args["gcp_instance"], "--gcp-zone", args.get("gcp_zone", "us-central1-a")]
         if args.get("gcp_project"):
             cmd += ["--gcp-project", args["gcp_project"]]
+        if args.get("aws_instance"):
+            cmd += ["--aws-instance", str(args["aws_instance"])]
+        if args.get("aws_region"):
+            cmd += ["--aws-region", args["aws_region"]]
+        if args.get("aws_profile"):
+            cmd += ["--aws-profile", args["aws_profile"]]
         if args.get("vast_instance"):
             cmd += ["--vast-instance", str(args["vast_instance"])]
         if args.get("ssh_host"):

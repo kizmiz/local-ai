@@ -85,6 +85,22 @@ python3 deploy_hf.py \
   --background
 ```
 
+## Quickstart: Push Remotely to an Existing AWS EC2 GPU Instance
+
+```bash
+python3 deploy_hf.py \
+  --aws-instance i-0123456789abcdef0 \
+  --aws-region us-east-1 \
+  --ssh-key ~/.ssh/my-key.pem \
+  --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --concurrency 10 \
+  --key-manager \
+  --smoke-test \
+  --background
+```
+
+AWS EC2 instances are auto-detected (DMI / hypervisor metadata), default to SSH user `ubuntu` (override with `--ssh-user ec2-user` on Amazon Linux), run the digest-pinned Muse Glimmer 1.5 Docker image (`--runtime auto` → `docker`), and store state in `/var/lib/local-ai` (or `~/.local/share/local-ai`).
+
 ## Connecting via SSH Tunnel (Default Outside Colab — Zero Public Exposure)
 
 `deploy_hf.py` now defaults to **`--host 127.0.0.1`** (and **`--tunnel none`** outside Colab), so **neither SGLang (`127.0.0.1:30001`) nor `key_manager.py` (`127.0.0.1:30000`) is exposed to the internet**, and there are **zero Cloudflare 100s idle socket drops**.
@@ -100,6 +116,12 @@ python3 deploy_hf.py \
   gcloud compute ssh <VM_NAME> --zone <ZONE> --tunnel-through-iap -- \
     -N -L 30000:127.0.0.1:30000 \
     -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes
+  ```
+- **AWS EC2 (zero open inbound ports via SSM):**
+  ```bash
+  aws ssm start-session --target <INSTANCE_ID> \
+    --document-name AWS-StartPortForwardingSession \
+    --parameters '{"portNumber":["30000"],"localPortNumber":["30000"]}'
   ```
 - Everyone points their client / Pi at **`http://127.0.0.1:30000/v1`** (and opens **`http://127.0.0.1:30000/keys`** for the Key Manager UI) using their individual `lai-...` Bearer key.
 - **Sharing safely with teammates (no shell access):** Add their public key to a dedicated SSH user's `authorized_keys` prefixed with:
