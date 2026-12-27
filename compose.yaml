@@ -1,0 +1,134 @@
+# One-command stack: digest-pinned SGLang (Muse Glimmer 1.5 NVFP4 + DFlash-2)
+# behind the stdlib key_manager.py auth proxy + /keys Web UI.
+#
+# Required env vars (export or put in a local .env file — never commit secrets):
+#   INTERNAL_API_KEY         Strong internal Bearer key between proxy and SGLang
+#   KEY_MANAGER_ADMIN_TOKEN  Admin token protecting the /keys Web UI & /api/keys
+#
+# Optional env vars:
+#   MODEL, SERVED_MODEL_NAME, CONTEXT_LENGTH (262144), MAX_RUNNING_REQUESTS (14),
+#   MEM_FRACTION (0.85), HOST_PORT (30000), RATE_LIMIT_RPM (120),
+#   IDLE_SHUTDOWN_MINUTES (0), HF_TOKEN
+#
+# Usage:
+#   INTERNAL_API_KEY=$(openssl rand -hex 24) \
+#   KEY_MANAGER_ADMIN_TOKEN=$(openssl rand -hex 24) \
+#   docker compose up -d
+#   docker compose exec key-manager issue --name alice
+#
+# Security: only 127.0.0.1:${HOST_PORT:-30000} is published on the host (SSH-tunnel-only).
+# SGLang stays strictly on the private Compose network with zero published ports.
+
+services:
+  sglang:
+    image: ${SGLANG_IMAGE:-lmsysorg/sglang:dev-muse-glimmer-15@sha256:b3bf08e765265b5e5e49a33d1f04e3d335a04dc5b46076f66043c7ab0383e587}
+    ipc: host
+    stop_grace_period: 30s
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - ${HF_CACHE_DIR:-${HOME}/.cache/huggingface}:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    # Remove the five --speculative-* flags below for sustained 12-20 concurrent batch agents
+    # or to reclaim ~550K BF16 KV cache tokens (1.64M vs 1.09M on 96 GB).
+    command:
+      - python3
+      - -m
+      - sglang.launch_server
+      - --model-path
+      - ${MODEL:-meta-models/Muse-Glimmer-1.5-30B-NVFP4}
+      - --served-model-name
+      - ${SERVED_MODEL_NAME:-Muse-Glimmer-1.5-30B-NVFP4}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "30001"
+      - --tp-size
+      - ${TP_SIZE:-1}
+      - --context-length
+      - ${CONTEXT_LENGTH:-262144}
+      - --max-running-requests
+      - ${MAX_RUNNING_REQUESTS:-14}
+      - --mem-fraction-static
+      - ${MEM_FRACTION:-0.85}
+      - --chunked-prefill-size
+      - ${CHUNKED_PREFILL_SIZE:-4096}
+      - --schedule-policy
+      - lpm
+      - --kv-cache-dtype
+      - bf16
+      - --language-model-only
+      - --reasoning-parser
+      - muse
+      - --tool-call-parser
+      - muse
+      - --speculative-algorithm
+      - DFLASH
+      - --speculative-draft-model-path
+      - meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+      - --speculative-num-draft-tokens
+      - "16"
+      - --speculative-draft-kv-cache-dtype
+      - bf16
+      - --speculative-draft-model-quantization
+      - modelopt_fp4
+      - --api-key
+      - ${INTERNAL_API_KEY:?Set INTERNAL_API_KEY}
+      - --admin-api-key
+      - ${INTERNAL_API_KEY:?Set INTERNAL_API_KEY}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:30001/health', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 60
+      start_period: 60s
+
+  key-manager:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      sglang:
+        condition: service_healthy
+    environment:
+      UPSTREAM_API_KEY: ${INTERNAL_API_KEY:?Set INTERNAL_API_KEY}
+      KEY_MANAGER_ADMIN_TOKEN: ${KEY_MANAGER_ADMIN_TOKEN:?Set KEY_MANAGER_ADMIN_TOKEN}
+    ports:
+      - "127.0.0.1:${HOST_PORT:-30000}:30000"
+    volumes:
+      - local_ai_data:/data
+    # Note: IDLE_SHUTDOWN_MINUTES stops key-manager cleanly without mounting docker.sock.
+    # To auto-stop the GPU engine/VM too, run deploy_hf.py on the host with --idle-shutdown-minutes.
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "30000"
+      - --upstream-host
+      - sglang
+      - --upstream-port
+      - "30001"
+      - --model
+      - ${SERVED_MODEL_NAME:-Muse-Glimmer-1.5-30B-NVFP4}
+      - --rate-limit-rpm
+      - ${RATE_LIMIT_RPM:-120}
+      - --audit-log
+      - /data/audit.jsonl
+      - --idle-shutdown-minutes
+      - ${IDLE_SHUTDOWN_MINUTES:-0}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:30000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  local_ai_data:

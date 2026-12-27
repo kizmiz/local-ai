@@ -13,6 +13,7 @@ Deploy **Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`)** or any Hu
 - [package.json](./package.json) / [.claude-plugin/plugin.json](./.claude-plugin/plugin.json) / [.mcp.json](./.mcp.json) — One-command plugin manifests across agent hosts.
 - [deploy_hf.py](./deploy_hf.py) — Single-file stdlib CLI that detects the environment/GPU, builds tuned `sglang` or `vllm` flags, optionally installs the engine, stages cached weights, exposes a tunnel on Colab, waits for `/health`, and can push/launch remotely on any GCP VM via `gcloud`.
 - [key_manager.py](./key_manager.py) — Stdlib SQLite API-key manager, **Web UI (`/keys`)**, SSH CLI (`issue` / `list` / `revoke`), and streaming OpenAI-compatible auth proxy (stores only SHA-256 key hashes).
+- [Dockerfile](./Dockerfile) / [compose.yaml](./compose.yaml) — One-command Docker Compose stack bundling the digest-pinned Muse Glimmer 1.5 SGLang container (no published ports) behind the containerized `key_manager.py` proxy on `127.0.0.1:30000`.
 - [deploy_colab.ipynb](./deploy_colab.ipynb) — Ready-to-upload Colab G4 notebook calling `deploy_hf.py` and `benchmark_agents.py`.
 - [benchmark_agents.py](./benchmark_agents.py) — Stdlib concurrent load tester simulating N agents sharing an identical system prompt prefix (reports aggregate TPS, per-agent TPS, TTFT p50/p95).
 
@@ -31,6 +32,23 @@ Add [`.mcp.json`](./.mcp.json) (replacing `./mcp_server.py` with the absolute pa
 
 ### Antigravity / Codex / Gemini CLI / Any Agent Skills Host
 Copy or symlink [`skills/local-ai-deploy/`](./skills/local-ai-deploy/) into your agent's skills directory (e.g. `~/.gemini/antigravity/skills/` or `~/.agents/skills/`).
+
+## Quickstart: One-Command Docker Compose (Any GPU Host with Docker + NVIDIA Container Toolkit)
+
+```bash
+INTERNAL_API_KEY="$(openssl rand -hex 24)" \
+KEY_MANAGER_ADMIN_TOKEN="$(openssl rand -hex 24)" \
+docker compose up -d
+
+# Issue / list / revoke keys
+docker compose exec key-manager issue --name alice
+docker compose exec key-manager list
+docker compose exec key-manager revoke alice
+```
+
+SGLang stays private on the internal Compose network (zero published ports) and `key-manager` binds only to **`127.0.0.1:30000`** (SSH-tunnel / SSM / IAP ready). Defaults match our 10-engineer benchmark (`262144` context, `bf16` KV cache, DFlash-2 ON); override via env vars (`CONTEXT_LENGTH`, `MAX_RUNNING_REQUESTS`, `MEM_FRACTION`, `HOST_PORT`, `RATE_LIMIT_RPM`, `IDLE_SHUTDOWN_MINUTES`, `HF_TOKEN`).
+
+*(Note: `IDLE_SHUTDOWN_MINUTES` inside Compose stops `key-manager` only — `docker.sock` is intentionally not mounted. Use `deploy_hf.py --idle-shutdown-minutes` on the host when you want automatic `docker stop` or VM poweroff.)*
 
 ## Quickstart: Google Colab (G4 / RTX PRO 6000 96 GB)
 
